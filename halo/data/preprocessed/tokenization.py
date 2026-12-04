@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-from datasets import Dataset, Features
+from datasets import Dataset, Features, Value
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -28,6 +28,7 @@ from halo.data.pipeline.coordinated_map import (
 )
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
+from halo.data.pipeline.threaded_text_encoding import coordinated_encode_text, supports_threaded_encoding
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -175,6 +176,18 @@ def _row_processor(
     )
 
 
+def _encodes_on_worker_threads(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, num_proc: int
+) -> bool:
+    """Raw text in a plain string column, more than one worker and a tokenizer whose ids the backend gives directly:
+    the cases :func:`coordinated_encode_text` writes the batched map's rows for."""
+    if config.mode != "text" or num_proc <= 1 or dataset._indices is not None:
+        return False
+    column = dataset.features.get(config.text_field)
+    is_text = isinstance(column, Value) and column.dtype in ("string", "large_string")
+    return is_text and supports_threaded_encoding(tokenizer)
+
+
 def _bake_labels(
     tokenized: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -233,15 +246,28 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    tokenized = coordinated_map(
-        dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
-        desc=f"tokenizing {split_name}",
-        batched=config.mode == "text",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-    )
+    num_proc = resolve_map_num_proc(config.num_proc)
+    if _encodes_on_worker_threads(dataset, tokenizer, config, num_proc):
+        tokenized = coordinated_encode_text(
+            dataset,
+            tokenizer,
+            max_length=config.max_length,
+            text_field=config.text_field,
+            append_eos=config.append_eos,
+            truncate=not config.pack_sequences,
+            desc=f"tokenizing {split_name}",
+            num_proc=num_proc,
+        )
+    else:
+        tokenized = coordinated_map(
+            dataset,
+            _row_processor(config, tokenizer, eos_token_ids),
+            desc=f"tokenizing {split_name}",
+            batched=config.mode == "text",
+            num_proc=num_proc,
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+        )
     tokenized = _drop_rejected_rows(
         tokenized,
         config,

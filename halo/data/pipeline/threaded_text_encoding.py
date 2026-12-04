@@ -1,0 +1,187 @@
+"""Raw-text tokenization in worker processes that each run the fast tokenizer's own Rust threads, the encode of one
+batch overlapping the Arrow write of the batch before it."""
+
+import concurrent.futures
+import contextlib
+import logging
+import multiprocessing
+import os
+from dataclasses import dataclass
+from typing import Any
+
+from datasets import Dataset, Features, List, Value
+from datasets.arrow_writer import ArrowWriter
+from transformers import PreTrainedTokenizerBase
+from transformers.tokenization_utils_base import PaddingStrategy, TruncationStrategy
+from transformers.tokenization_utils_tokenizers import TokenizersBackend
+
+from halo.data.pipeline.coordinated_map import coordinated_dataset_operation
+from halo.data.pipeline.map_cache_key import map_cache_file_name
+from halo.data.pipeline.text_rows import build_text_batch_processor
+
+logger = logging.getLogger(__name__)
+
+# Rust threads per worker process: on 16 pinned CPUs, 8 workers of 2 threads kept the encode busy while each worker's
+# one Python thread converted and wrote its previous batch.
+THREADS_PER_WORKER = 2
+# Documents per encode call and per written batch, the size ``datasets`` maps a batch at.
+BATCH_ROWS = 1000
+# The columns and widths the batched map writes for these rows.
+TEXT_ROW_FEATURES = Features({"input_ids": List(Value("int32")), "attention_mask": List(Value("int8"))})
+
+
+@dataclass(frozen=True)
+class _EncodeJob:
+    dataset: Dataset
+    tokenizer: PreTrainedTokenizerBase
+    max_length: int
+    text_field: str
+    append_eos: bool
+    truncate: bool
+    bounds: tuple[int, ...]
+
+
+# The job a worker reads after the fork, so neither the tokenizer nor the dataset is pickled to it.
+_forked_job: _EncodeJob | None = None
+
+
+def supports_threaded_encoding(tokenizer: Any) -> bool:
+    """A fast tokenizer whose call reaches its Rust ``encode_batch`` through the stock ``__call__`` and
+    ``_encode_plus``: a class that overrides either, or swaps modes around them, may change the ids on the way. By
+    ``type()``, since a proxy may report another ``__class__``."""
+    cls = type(tokenizer)
+    return (
+        issubclass(cls, TokenizersBackend)
+        and cls.__call__ is PreTrainedTokenizerBase.__call__
+        and cls._encode_plus is TokenizersBackend._encode_plus
+        and not hasattr(cls, "_switch_to_input_mode")
+    )
+
+
+def _build_backend_encode(tokenizer: TokenizersBackend):
+    """The ids ``tokenizer(texts, add_special_tokens=False, truncation=False)`` returns, from the backend directly:
+    the backend state that call sets first, then the one ``encode_batch`` it makes."""
+    tokenizer.set_truncation_and_padding(
+        padding_strategy=PaddingStrategy.DO_NOT_PAD,
+        truncation_strategy=TruncationStrategy.DO_NOT_TRUNCATE,
+        max_length=None,
+        stride=0,
+        pad_to_multiple_of=None,
+        padding_side=None,
+    )
+    backend = tokenizer.backend_tokenizer
+    backend.encode_special_tokens = tokenizer.split_special_tokens
+
+    def encode(texts: list[str]) -> list[list[int]]:
+        return [encoding.ids for encoding in backend.encode_batch(texts, add_special_tokens=False)]
+
+    return encode
+
+
+def _start_worker(threads: int) -> None:
+    # The fork leaves the parent's setting behind: only this process's encode runs on threads.
+    os.environ["TOKENIZERS_PARALLELISM"] = "true"
+    os.environ["RAYON_NUM_THREADS"] = str(threads)
+
+
+def _encode_part(part: int, path: str) -> int:
+    """Rows ``bounds[part]:bounds[part + 1]`` of the forked job, written to ``path``; returns how many."""
+    job = _forked_job
+    process = build_text_batch_processor(
+        job.tokenizer,
+        job.max_length,
+        text_field=job.text_field,
+        append_eos=job.append_eos,
+        truncate=job.truncate,
+        encode=_build_backend_encode(job.tokenizer),
+    )
+    texts = job.dataset.data.column(job.text_field)
+    start, stop = job.bounds[part], job.bounds[part + 1]
+
+    def encode_batch(begin: int) -> dict[str, list]:
+        return process({job.text_field: texts.slice(begin, min(BATCH_ROWS, stop - begin)).to_pylist()})
+
+    begins = list(range(start, stop, BATCH_ROWS))
+    with ArrowWriter(features=TEXT_ROW_FEATURES, path=path) as writer:
+        with concurrent.futures.ThreadPoolExecutor(1) as encoder:
+            # The encode releases the GIL, so the next batch encodes while this one is written.
+            pending = encoder.submit(encode_batch, begins[0]) if begins else None
+            for following in begins[1:]:
+                batch = pending.result()
+                pending = encoder.submit(encode_batch, following)
+                writer.write_batch(batch)
+            if pending is not None:
+                writer.write_batch(pending.result())
+        num_rows, _ = writer.finalize()
+    return num_rows
+
+
+def _encode_into(job: _EncodeJob, cache_file_name: str, workers: int, threads: int) -> None:
+    """Every part in its own forked worker, then the parts concatenated into ``cache_file_name`` in row order."""
+    global _forked_job
+    parts = [f"{cache_file_name}.part-{part:05d}-of-{workers:05d}" for part in range(workers)]
+    _forked_job = job
+    try:
+        with concurrent.futures.ProcessPoolExecutor(
+            workers, mp_context=multiprocessing.get_context("fork"), initializer=_start_worker, initargs=(threads,)
+        ) as pool:
+            written = list(pool.map(_encode_part, range(workers), parts))
+        expected = [job.bounds[part + 1] - job.bounds[part] for part in range(workers)]
+        if written != expected:
+            raise RuntimeError(f"Tokenizing wrote {written} rows per part where the input holds {expected}.")
+        staging = f"{cache_file_name}.staging"
+        with ArrowWriter(features=TEXT_ROW_FEATURES, path=staging) as writer:
+            for part in parts:
+                writer.write_table(Dataset.from_file(part).data.table)
+            writer.finalize()
+        os.replace(staging, cache_file_name)
+    finally:
+        _forked_job = None
+        for part in parts:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(part)
+
+
+def coordinated_encode_text(
+    dataset: Dataset,
+    tokenizer: TokenizersBackend,
+    max_length: int,
+    text_field: str,
+    append_eos: bool,
+    truncate: bool,
+    desc: str,
+    num_proc: int,
+) -> Dataset:
+    """COLLECTIVE: the rows :func:`build_text_batch_processor` maps ``dataset`` to, in order and at the widths that
+    map writes, tokenized by ``num_proc // THREADS_PER_WORKER`` forked workers of ``THREADS_PER_WORKER`` encode threads
+    each. Takes a tokenizer :func:`supports_threaded_encoding` accepts and a dataset without an indices mapping; a
+    worker's failure raises on every rank."""
+    process = build_text_batch_processor(
+        tokenizer, max_length, text_field=text_field, append_eos=append_eos, truncate=truncate
+    )
+    cache_file_name = map_cache_file_name(
+        "map",
+        process,
+        dataset,
+        desc,
+        {"batched": True, "remove_columns": list(dataset.column_names)},
+        cache_key_extras={"encoding": "worker threads", "features": TEXT_ROW_FEATURES.to_dict()},
+    )
+    num_rows = len(dataset)
+
+    def encode(*, num_proc: int | None, load_from_cache_file: bool, cache_file_name: str) -> Dataset:
+        if not (load_from_cache_file and os.path.exists(cache_file_name)):
+            cpus = num_proc or 1
+            workers = max(1, min(cpus // THREADS_PER_WORKER, -(-num_rows // BATCH_ROWS)))
+            bounds = tuple(num_rows * part // workers for part in range(workers + 1))
+            job = _EncodeJob(dataset, tokenizer, max_length, text_field, append_eos, truncate, bounds)
+            _encode_into(job, cache_file_name, workers, max(1, cpus // workers))
+        return Dataset.from_file(cache_file_name)
+
+    return coordinated_dataset_operation(
+        encode,
+        dataset=dataset,
+        operation_name=f"map operation ({desc})",
+        num_proc=num_proc,
+        cache_file_name=cache_file_name,
+    )

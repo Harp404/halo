@@ -158,11 +158,12 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
+    encode: Callable[[list[str]], list[list[int]]] | None = None,
 ) -> Callable[[dict[str, list]], dict[str, list]]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
     typed rejection row for empty text. One tokenizer call encodes the batch's documents, which skips the per-call
-    overhead a row map pays. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps
-    it, ``bfd`` drops it)."""
+    overhead a row map pays; ``encode`` replaces that call with one returning the same ids. ``truncate=False`` when
+    packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
@@ -171,11 +172,13 @@ def build_text_batch_processor(
     def process_batch(batch: dict[str, list]) -> dict[str, list]:
         texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
         kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
-        encoded = (
-            tokenizer([texts[i] for i in kept], add_special_tokens=False, truncation=False)["input_ids"]
-            if kept
-            else []
-        )
+        kept_texts = [texts[i] for i in kept]
+        if not kept:
+            encoded = []
+        elif encode is not None:
+            encoded = encode(kept_texts)
+        else:
+            encoded = tokenizer(kept_texts, add_special_tokens=False, truncation=False)["input_ids"]
         rejection = build_rejection_row()
         input_ids = [rejection["input_ids"]] * len(texts)
         attention_mask = [rejection["attention_mask"]] * len(texts)
