@@ -6,10 +6,20 @@
 import pyarrow as pa
 import pytest
 from datasets import Dataset
+from datasets.table import InMemoryTable
 
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
-from halo.data.pipeline.rejected_rows import blank_conversation, build_rejection_row, is_valid_example
+from halo.data.pipeline.coordinated_map import (
+    coordinated_drop_rejected_rows,
+    coordinated_filter,
+    coordinated_map_and_filter,
+)
+from halo.data.pipeline.rejected_rows import (
+    blank_conversation,
+    build_rejection_row,
+    find_valid_row_mask,
+    is_valid_example,
+)
 from halo.data.pipeline.text_rows import build_chat_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset, tokenize_vlm_dataset
@@ -377,6 +387,63 @@ def test_tokenize_vlm_dataset_survives_all_rejected_writer_batch():
         assert row["pixel_values"] is None  # text-only rows keep nullable vision columns
     # The pinned schema decides the Arrow types; batch inference would call pixel_values null here.
     assert not pa.types.is_null(tokenized.data.schema.field("pixel_values").type)
+
+
+# Every shape the row predicate rules on: kept rows, the typed sentinel, a padded real row, empty, null and all-zero
+# masks, null ids and a missing mask. Repeated so the rows span several Arrow batches.
+_MASK_ROWS = [
+    ([5, 6, 7], [1, 1, 1]),
+    ([0], [0]),
+    ([5, 6, 0], [1, 1, 0]),
+    ([5, 6], [0, 0]),
+    ([], []),
+    (None, None),
+    ([5], None),
+    ([5, 6], []),
+    (None, [1]),
+    ([9], [1]),
+]
+
+
+def _mask_dataset(repeats: int) -> Dataset:
+    rows = _MASK_ROWS * repeats
+    table = pa.table(
+        {
+            "input_ids": pa.array([ids for ids, _ in rows], pa.list_(pa.int32())),
+            "attention_mask": pa.array([mask for _, mask in rows], pa.list_(pa.int8())),
+        }
+    )
+    return Dataset(InMemoryTable(pa.Table.from_batches(table.combine_chunks().to_batches(max_chunksize=7))))
+
+
+def test_valid_row_mask_matches_the_row_predicate():
+    """The Arrow mask decides every row as :func:`is_valid_example` does, across batch boundaries."""
+    dataset = _mask_dataset(repeats=5)
+    expected = [is_valid_example(row) for row in dataset]
+
+    assert find_valid_row_mask(dataset).tolist() == expected
+    assert find_valid_row_mask(dataset.remove_columns("attention_mask")).tolist() == [
+        is_valid_example(row) for row in dataset.remove_columns("attention_mask")
+    ]
+
+
+def test_valid_row_mask_leaves_other_columns_to_the_row_predicate():
+    """A string column, a missing field or an indices mapping get no Arrow verdict."""
+    assert find_valid_row_mask(Dataset.from_dict({"prompt": ["a", ""]}), filter_field="prompt") is None
+    assert find_valid_row_mask(_mask_dataset(repeats=1), filter_field="labels") is None
+    assert find_valid_row_mask(_mask_dataset(repeats=1).select([0, 2])) is None
+
+
+def test_drop_rejected_rows_keeps_what_the_filter_keeps():
+    """The Arrow path keeps the rows, in order, that the worker filter keeps, and hands back an all-valid split."""
+    dataset = _mask_dataset(repeats=40)
+
+    kept = coordinated_drop_rejected_rows(dataset, num_proc=2)
+    filtered = coordinated_filter(dataset, is_valid_example, num_proc=2)
+
+    assert kept.to_list() == filtered.to_list()
+    all_valid = Dataset.from_dict({"input_ids": [[1], [2, 3]], "attention_mask": [[1], [1, 0]]})
+    assert coordinated_drop_rejected_rows(all_valid) is all_valid
 
 
 if __name__ == "__main__":

@@ -3,6 +3,9 @@
 import logging
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.data.conversation import TEXT_PART_TYPES
@@ -96,6 +99,42 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)
+
+
+def _is_integer_list(column_type: pa.DataType) -> bool:
+    return (pa.types.is_list(column_type) or pa.types.is_large_list(column_type)) and pa.types.is_integer(
+        column_type.value_type
+    )
+
+
+def _has_nonzero_or_is_null(lists: pa.Array) -> np.ndarray:
+    """Per row: a null list, or one holding a nonzero value, as ``mask is None or any(mask)`` reads it."""
+    lengths = pc.fill_null(pc.list_value_length(lists), 0).to_numpy(zero_copy_only=False).astype(np.int64)
+    nonzero = pc.list_flatten(lists).to_numpy(zero_copy_only=False) != 0
+    nonzero_before = np.concatenate(([0], np.cumsum(nonzero, dtype=np.int64)))
+    ends = np.cumsum(lengths)
+    has_nonzero = nonzero_before[ends] > nonzero_before[ends - lengths]
+    return has_nonzero | lists.is_null().to_numpy(zero_copy_only=False)
+
+
+def find_valid_row_mask(dataset: Dataset, filter_field: str = "input_ids") -> np.ndarray | None:
+    """:func:`is_valid_example` of every row, read from Arrow without formatting a row: one bool per row, or ``None``
+    where ``filter_field`` or ``attention_mask`` is not a list of integers, or the rows sit behind an indices mapping,
+    which leaves the decision to the row predicate."""
+    schema = dataset.data.schema
+    if dataset._indices is not None or filter_field not in schema.names:
+        return None
+    columns = [name for name in (filter_field, "attention_mask") if name in schema.names]
+    if not all(_is_integer_list(schema.field(name).type) for name in columns):
+        return None
+    valid = []
+    for batch in dataset.data.table.select(columns).to_batches():
+        has_ids = pc.fill_null(pc.greater(pc.list_value_length(batch.column(0)), 0), False)
+        batch_valid = has_ids.to_numpy(zero_copy_only=False)
+        if len(columns) == 2:
+            batch_valid &= _has_nonzero_or_is_null(batch.column(1))
+        valid.append(batch_valid)
+    return np.concatenate(valid) if valid else np.zeros(0, dtype=bool)
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:

@@ -22,6 +22,7 @@ from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
 from halo.data.pipeline.map_cache_key import (
+    carry_cache_key,
     map_cache_file_name,
     packed_cache_file_name,
     stamp_cache_key,
@@ -34,7 +35,12 @@ from halo.data.pipeline.map_column_types import (
     has_json_leaves,
     merge_retyped_columns,
 )
-from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
+from halo.data.pipeline.rejected_rows import (
+    dataset_total_size,
+    find_valid_row_mask,
+    is_valid_example,
+    report_rejected_rows,
+)
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -319,6 +325,26 @@ def coordinated_filter(
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
+def coordinated_drop_rejected_rows(
+    dataset: Dataset | DatasetDict,
+    filter_field: str = "input_ids",
+    desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
+) -> Dataset | DatasetDict:
+    """COLLECTIVE: ``dataset`` without the rows :func:`is_valid_example` rejects, in order. Integer-list columns are
+    judged from Arrow on every rank alike, with no worker pass and no cache file; the dataset comes back as it is when
+    no row is rejected. Any other column goes through :func:`coordinated_filter`."""
+    if isinstance(dataset, Dataset):
+        valid = find_valid_row_mask(dataset, filter_field)
+        if valid is not None:
+            if valid.all():
+                return dataset
+            return carry_cache_key(dataset, dataset.select(np.flatnonzero(valid)), f"valid:{filter_field}")
+    return coordinated_filter(
+        dataset, functools.partial(is_valid_example, filter_field=filter_field), desc=desc, num_proc=num_proc
+    )
+
+
 def _run_or_record(work: Callable[[], Any], label: str) -> tuple[Any, BaseException | None]:
     """``(result, failure)``, any ``BaseException`` recorded: a rank-local raise would strand the peers in the join
     that follows, which raises it on every rank."""
@@ -474,11 +500,8 @@ def coordinated_map_and_filter(
         **map_kwargs,
     )
 
-    filtered = coordinated_filter(
-        processed,
-        functools.partial(is_valid_example, filter_field=filter_field),
-        desc=f"filtering rejected {filter_field}",
-        num_proc=num_proc,
+    filtered = coordinated_drop_rejected_rows(
+        processed, filter_field=filter_field, desc=f"filtering rejected {filter_field}", num_proc=num_proc
     )
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")

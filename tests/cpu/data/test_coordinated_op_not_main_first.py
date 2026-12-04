@@ -36,6 +36,7 @@ COLLECTIVE_CALLEES = frozenset(
         "run_load_rank_first",
         "coordinated_map",
         "coordinated_filter",
+        "coordinated_drop_rejected_rows",
         "coordinated_map_and_filter",
         "coordinated_pack",
         "is_sharded_dataset_across_ranks",
