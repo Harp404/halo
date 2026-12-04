@@ -167,7 +167,6 @@ def build_text_batch_processor(
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
-    rejection = build_rejection_row()
 
     def process_batch(batch: dict[str, list]) -> dict[str, list]:
         texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
@@ -177,6 +176,7 @@ def build_text_batch_processor(
             if kept
             else []
         )
+        rejection = build_rejection_row()
         input_ids = [rejection["input_ids"]] * len(texts)
         attention_mask = [rejection["attention_mask"]] * len(texts)
         for i, ids in zip(kept, encoded, strict=True):
