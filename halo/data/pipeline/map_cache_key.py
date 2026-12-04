@@ -41,6 +41,8 @@ _SCALAR_TYPES = (str, int, float, bool, type(None))
 # rewrites it): hashed, it would key on the last call and split the writer rank from its peers.
 _MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
 
+_JSON_DECODER = json.JSONDecoder()
+
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
 _content_sig_failed_warned: set[str] = set()
@@ -84,6 +86,51 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
+def _mutable_entry_spans(serialized: str) -> list[tuple[int, int]] | None:
+    """Where each per-call entry of a compact JSON object sits, its key through its trailing comma, read from the head
+    of the object only: tokenizers writes them ahead of the vocabulary. ``None`` on any other shape."""
+    remaining = set(_MUTABLE_BACKEND_STATE_KEYS)
+    spans = []
+    pos = 1 if serialized.startswith("{") else -1
+    try:
+        while remaining and pos > 0:
+            start = pos
+            key, pos = _JSON_DECODER.raw_decode(serialized, pos)
+            if serialized[pos] != ":":
+                return None
+            _, pos = _JSON_DECODER.raw_decode(serialized, pos + 1)
+            if serialized[pos] == ",":
+                pos += 1
+            elif serialized[pos] != "}":
+                return None
+            if key in remaining:
+                remaining.discard(key)
+                spans.append((start, pos))
+            if serialized[pos - 1] != ",":
+                break
+    except (json.JSONDecodeError, IndexError):
+        return None
+    return spans if pos > 0 else None
+
+
+def _backend_state_digest(serialized: str) -> str:
+    """Hash of a fast backend's serialized state without its per-call entries. Cutting them from the text spares
+    parsing and re-writing the whole vocabulary, most of a bake's cache naming; another shape is parsed in full."""
+    spans = _mutable_entry_spans(serialized)
+    if spans is None:
+        state = json.loads(serialized)
+        for key in _MUTABLE_BACKEND_STATE_KEYS:
+            state.pop(key, None)
+        return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+    digest = hashlib.md5()
+    kept_from = 0
+    for start, end in spans:
+        digest.update(serialized[kept_from:start].encode())
+        kept_from = end
+    digest.update(serialized[kept_from:].encode())
+    return digest.hexdigest()[:16]
+
+
 def _tokenizer_content_sig(val: Any) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
@@ -91,10 +138,7 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
-            for key in _MUTABLE_BACKEND_STATE_KEYS:
-                state.pop(key, None)
-            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            return _backend_state_digest(backend.to_str())
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]
@@ -118,8 +162,9 @@ def _tokenizer_content_sig(val: Any) -> str | None:
 
 
 def _leaf_tokenizer_identity(val: Any) -> str | None:
-    """Signature for a bare tokenizer, or None. The template hash and special-token ids catch overrides that change
-    baked ids at identical content; the source term is the content hash, not a path a resume repoints."""
+    """Signature for a bare tokenizer, or None. The template hash, special-token ids and ``split_special_tokens``
+    catch overrides that change baked ids at identical content; the source term is the content hash, not a path a
+    resume repoints."""
     name_or_path = getattr(val, "name_or_path", None)
     vocab_size = getattr(val, "vocab_size", None)
     if name_or_path is None and vocab_size is None:
@@ -130,7 +175,14 @@ def _leaf_tokenizer_identity(val: Any) -> str | None:
         length = None
     specials = ":".join(
         str(getattr(val, attr, None))
-        for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "padding_side", "truncation_side")
+        for attr in (
+            "bos_token_id",
+            "eos_token_id",
+            "pad_token_id",
+            "padding_side",
+            "truncation_side",
+            "split_special_tokens",
+        )
     )
     source = _tokenizer_content_sig(val) or name_or_path
     return f"{type(val).__name__}:{source}:{vocab_size}:{length}:{_template_sig(getattr(val, 'chat_template', None))}:{specials}"

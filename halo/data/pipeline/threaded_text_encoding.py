@@ -10,7 +10,9 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, Features, List, Value, concatenate_datasets
 from datasets.arrow_writer import ArrowWriter
 from transformers import PreTrainedTokenizerBase
@@ -79,6 +81,19 @@ def _build_backend_encode(tokenizer: TokenizersBackend):
         return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
 
     return encode
+
+
+def _bounds_by_text_bytes(texts: pa.ChunkedArray, workers: int) -> tuple[int, ...]:
+    """Row bounds cutting ``texts`` into ``workers`` runs in order of about equal bytes: a part's encode time follows
+    its text, not its row count, and the slowest part sets the bake's."""
+    num_rows = len(texts)
+    if workers == 1 or num_rows == 0:
+        return (0, num_rows)
+    # One byte per row on top of its text keeps a run of empty rows from landing in one part for free.
+    cumulative = np.cumsum(pc.add(pc.fill_null(pc.binary_length(texts), 0), 1).to_numpy())
+    targets = cumulative[-1] * np.arange(1, workers) / workers
+    inner = np.minimum(np.searchsorted(cumulative, targets) + 1, num_rows)
+    return (0, *(int(bound) for bound in inner), num_rows)
 
 
 def _start_worker(threads: int) -> None:
@@ -203,7 +218,7 @@ def coordinated_encode_text(
         if names is None:
             cpus = num_proc or 1
             workers = max(1, min(cpus // THREADS_PER_WORKER, -(-num_rows // BATCH_ROWS)))
-            bounds = tuple(num_rows * part // workers for part in range(workers + 1))
+            bounds = _bounds_by_text_bytes(dataset.data.column(text_field), workers)
             job = _EncodeJob(dataset, tokenizer, max_length, text_field, append_eos, truncate, bounds)
             names = _encode_into(job, cache_file_name, workers, max(1, cpus // workers))
         return _load_parts(names)

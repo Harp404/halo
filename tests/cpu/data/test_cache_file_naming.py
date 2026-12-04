@@ -28,7 +28,9 @@ from halo.data.pipeline import map_cache_key
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
 from halo.data.pipeline.map_cache_key import (
     CACHE_KEY_ATTR,
+    _backend_state_digest,
     _closure_fingerprint,
+    _mutable_entry_spans,
     _tokenizer_content_sig,
     function_cache_id,
     kwargs_fingerprint,
@@ -339,6 +341,15 @@ def test_tokenizer_content_sig_ignores_per_call_padding_and_truncation():
     ), "a used tokenizer keyed a different cache than a freshly loaded one"
 
 
+def test_split_special_tokens_keys_a_different_cache():
+    """Splitting special-token text changes the ids a map writes and leaves the backend's serialized state as it is,
+    so only the identity's own term keeps the two settings' rows apart."""
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    kept = kwargs_fingerprint({"tokenizer": tokenizer})
+    tokenizer.split_special_tokens = True
+    assert kwargs_fingerprint({"tokenizer": tokenizer}) != kept
+
+
 def test_tokenizer_content_sig_still_separates_different_vocabs():
     """Two backends differing only in vocab still key different caches, or dropping the state trades a race for a
     cross-model collision."""
@@ -366,6 +377,21 @@ def test_tokenizer_content_sig_still_separates_different_vocabs():
     templated = _backend(dict(shared))
     templated.post_processor = TemplateProcessing(single="a $A", special_tokens=[("a", 1)])
     assert _tokenizer_content_sig(_Fast(templated)) != same, "a post-processor change must key a different cache"
+
+
+def test_backend_state_digest_cuts_the_per_call_entries_from_any_shape():
+    """The text cut and the full-parse fallback both drop exactly the per-call entries, wherever they sit."""
+    compact = '{"version":"1.0","truncation":{"max_length":4},"padding":null,"model":{"vocab":{"a":0}}}'
+    reset = '{"version":"1.0","truncation":null,"padding":null,"model":{"vocab":{"a":0}}}'
+    other = '{"version":"1.0","truncation":null,"padding":null,"model":{"vocab":{"b":0}}}'
+    assert _mutable_entry_spans(compact) is not None
+    assert _backend_state_digest(compact) == _backend_state_digest(reset)
+    assert _backend_state_digest(reset) != _backend_state_digest(other)
+
+    spaced = '{"version": "1.0", "truncation": {"max_length": 4}, "padding": null, "model": {"vocab": {"a": 0}}}'
+    assert _mutable_entry_spans(spaced) is None
+    assert _backend_state_digest(spaced) == _backend_state_digest(spaced.replace('{"max_length": 4}', "null"))
+    assert _backend_state_digest(spaced) != _backend_state_digest(spaced.replace('"a"', '"b"'))
 
 
 def test_kwargs_scalar_lists_distinct():

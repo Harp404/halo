@@ -1,6 +1,7 @@
 """Raw text tokenized on worker threads gives the batched map's rows: the same ids, order, rejection rows and column
 widths, for tokenizers whose call reaches the backend unchanged; anything else keeps the map."""
 
+import pyarrow as pa
 import pytest
 from datasets import Dataset
 
@@ -36,7 +37,8 @@ def _map_rows(dataset, tokenizer, truncate):
 
 @pytest.mark.parametrize("truncate", [False, True])
 @pytest.mark.parametrize("split_special_tokens", [False, True])
-def test_worker_threads_write_the_batched_maps_rows(truncate, split_special_tokens):
+def test_worker_threads_write_the_batched_maps_rows(truncate, split_special_tokens, monkeypatch, tmp_path):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     tokenizer.split_special_tokens = split_special_tokens
     dataset = Dataset.from_dict({"text": _TEXTS, "id": list(range(len(_TEXTS)))})
@@ -100,6 +102,22 @@ def test_a_complete_part_set_is_reused_and_an_incomplete_one_recomputed(monkeypa
     assert run().to_list() == first
     assert len(encodes) == 2
     assert sorted(tmp_path.glob("*_of_*.arrow")) == parts
+
+
+def test_parts_split_the_text_bytes_evenly_in_row_order():
+    """Long documents up front: an equal row split would give the first worker most of the text."""
+    texts = pa.chunked_array([["x" * 1000] * 100, ["y"] * 900, [None, ""] * 50])
+    bounds = threaded_text_encoding._bounds_by_text_bytes(texts, 4)
+
+    assert bounds[0] == 0 and bounds[-1] == len(texts)
+    assert list(bounds) == sorted(bounds)
+    part_bytes = [
+        sum(len(t or "") + 1 for t in texts[a:b].to_pylist()) for a, b in zip(bounds, bounds[1:], strict=False)
+    ]
+    # A whole-row cut lands within one long row of its target on either side.
+    assert max(part_bytes) - min(part_bytes) <= 2 * 1001, part_bytes
+    assert threaded_text_encoding._bounds_by_text_bytes(texts, 1) == (0, len(texts))
+    assert threaded_text_encoding._bounds_by_text_bytes(pa.chunked_array([], pa.string()), 4) == (0, 0)
 
 
 def test_only_a_stock_fast_tokenizer_qualifies():
