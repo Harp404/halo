@@ -78,6 +78,30 @@ def test_a_failing_worker_fails_the_operation(monkeypatch):
         )
 
 
+def test_a_complete_part_set_is_reused_and_an_incomplete_one_recomputed(monkeypatch, tmp_path):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    dataset = Dataset.from_dict({"text": [f"document {i}" for i in range(3000)]})
+    encodes = []
+    real = threaded_text_encoding._encode_into
+    monkeypatch.setattr(threaded_text_encoding, "_encode_into", lambda *a: encodes.append(a) or real(*a))
+
+    def run():
+        return coordinated_encode_text(dataset, tokenizer, 32, "text", True, False, desc="reuse", num_proc=4)
+
+    first = run().to_list()
+    parts = sorted(tmp_path.glob("*_of_*.arrow"))
+    assert len(parts) == 2 and len(encodes) == 1
+
+    assert run().to_list() == first
+    assert len(encodes) == 1
+
+    parts[1].unlink()
+    assert run().to_list() == first
+    assert len(encodes) == 2
+    assert sorted(tmp_path.glob("*_of_*.arrow")) == parts
+
+
 def test_only_a_stock_fast_tokenizer_qualifies():
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     assert supports_threaded_encoding(tokenizer)

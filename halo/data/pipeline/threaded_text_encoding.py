@@ -1,8 +1,9 @@
 """Raw-text tokenization in worker processes that each run the fast tokenizer's own Rust threads, the encode of one
-batch overlapping the Arrow write of the batch before it."""
+batch overlapping the Arrow write of the batch before it, each worker's rows kept in a cache file of its own."""
 
 import concurrent.futures
 import contextlib
+import glob
 import logging
 import multiprocessing
 import os
@@ -10,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pyarrow as pa
-from datasets import Dataset, Features, List, Value
+from datasets import Dataset, Features, List, Value, concatenate_datasets
 from datasets.arrow_writer import ArrowWriter
 from transformers import PreTrainedTokenizerBase
 from transformers.tokenization_utils_base import PaddingStrategy, TruncationStrategy
@@ -121,30 +122,53 @@ def _encode_part(part: int, path: str) -> int:
     return num_rows
 
 
-def _encode_into(job: _EncodeJob, cache_file_name: str, workers: int, threads: int) -> None:
-    """Every part in its own forked worker, then the parts concatenated into ``cache_file_name`` in row order."""
+def _part_file_name(cache_file_name: str, part: int, parts: int) -> str:
+    return f"{cache_file_name.removesuffix('.arrow')}_{part:05d}_of_{parts:05d}.arrow"
+
+
+def _part_files(cache_file_name: str) -> list[str] | None:
+    """The complete set of part files an earlier encode published under ``cache_file_name``, in row order, else
+    ``None``."""
+    stem = cache_file_name.removesuffix(".arrow")
+    found = glob.glob(f"{glob.escape(stem)}_[0-9]*_of_[0-9]*.arrow")
+    counts = {int(path.rsplit("_of_", 1)[1].removesuffix(".arrow")) for path in found}
+    if len(counts) != 1:
+        return None
+    (parts,) = counts
+    names = [_part_file_name(cache_file_name, part, parts) for part in range(parts)]
+    return names if set(names) == set(found) else None
+
+
+def _encode_into(job: _EncodeJob, cache_file_name: str, workers: int, threads: int) -> list[str]:
+    """Every part in its own forked worker, each written to its own file; returns the files in row order. They are
+    published together once every part is written, so a set left by a failed run is never read as complete."""
     global _forked_job
-    parts = [f"{cache_file_name}.part-{part:05d}-of-{workers:05d}" for part in range(workers)]
+    for stale in glob.glob(f"{glob.escape(cache_file_name.removesuffix('.arrow'))}_[0-9]*_of_[0-9]*.arrow*"):
+        os.remove(stale)
+    names = [_part_file_name(cache_file_name, part, workers) for part in range(workers)]
+    staged = [f"{name}.staging" for name in names]
     _forked_job = job
     try:
         with concurrent.futures.ProcessPoolExecutor(
             workers, mp_context=multiprocessing.get_context("fork"), initializer=_start_worker, initargs=(threads,)
         ) as pool:
-            written = list(pool.map(_encode_part, range(workers), parts))
+            written = list(pool.map(_encode_part, range(workers), staged))
         expected = [job.bounds[part + 1] - job.bounds[part] for part in range(workers)]
         if written != expected:
             raise RuntimeError(f"Tokenizing wrote {written} rows per part where the input holds {expected}.")
-        staging = f"{cache_file_name}.staging"
-        with ArrowWriter(features=TEXT_ROW_FEATURES, path=staging) as writer:
-            for part in parts:
-                writer.write_table(Dataset.from_file(part).data.table)
-            writer.finalize()
-        os.replace(staging, cache_file_name)
+        for staging, name in zip(staged, names, strict=True):
+            os.replace(staging, name)
     finally:
         _forked_job = None
-        for part in parts:
+        for staging in staged:
             with contextlib.suppress(FileNotFoundError):
-                os.remove(part)
+                os.remove(staging)
+    return names
+
+
+def _load_parts(names: list[str]) -> Dataset:
+    parts = [Dataset.from_file(name) for name in names]
+    return parts[0] if len(parts) == 1 else concatenate_datasets(parts)
 
 
 def coordinated_encode_text(
@@ -175,13 +199,14 @@ def coordinated_encode_text(
     num_rows = len(dataset)
 
     def encode(*, num_proc: int | None, load_from_cache_file: bool, cache_file_name: str) -> Dataset:
-        if not (load_from_cache_file and os.path.exists(cache_file_name)):
+        names = _part_files(cache_file_name) if load_from_cache_file else None
+        if names is None:
             cpus = num_proc or 1
             workers = max(1, min(cpus // THREADS_PER_WORKER, -(-num_rows // BATCH_ROWS)))
             bounds = tuple(num_rows * part // workers for part in range(workers + 1))
             job = _EncodeJob(dataset, tokenizer, max_length, text_field, append_eos, truncate, bounds)
-            _encode_into(job, cache_file_name, workers, max(1, cpus // workers))
-        return Dataset.from_file(cache_file_name)
+            names = _encode_into(job, cache_file_name, workers, max(1, cpus // workers))
+        return _load_parts(names)
 
     return coordinated_dataset_operation(
         encode,
