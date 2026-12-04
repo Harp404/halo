@@ -48,6 +48,9 @@ class _WordTokenizer:
         return self.vocab_size
 
     def __call__(self, text, add_special_tokens=True, truncation=False, padding=False, max_length=None, **kwargs):
+        if isinstance(text, list):
+            rows = [self(one, truncation=truncation, max_length=max_length)["input_ids"] for one in text]
+            return {"input_ids": rows, "attention_mask": [[1] * len(ids) for ids in rows]}
         ids = [2 + (i % 97) for i, _ in enumerate(text.split())]
         if truncation and max_length is not None:
             ids = ids[:max_length]
@@ -232,7 +235,7 @@ def test_map_and_filter_survives_all_rejected_writer_batch():
 
 
 def test_tokenize_dataset_text_mode_survives_all_rejected_writer_batch():
-    """The same writer-batch shape through the preprocessing text path, where build_text_row_processor rejects empty
+    """The same writer-batch shape through the preprocessing text path, where build_text_batch_processor rejects empty
     documents."""
     dataset = Dataset.from_dict({"text": [""] * _NUM_REJECTED + ["a few real words here"] * _NUM_VALID})
     config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=2)
