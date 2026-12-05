@@ -249,14 +249,14 @@ resolved applier's signature does not accept is dropped with a warning naming it
 | `swiglu` | On | Auto-off where the applier's own default is `False` (GptOss, whose upstream applier has no SwiGLU patch block; Qwen3-VL), and where an upstream applier's expert-FFN swap is replaced by an EP layer, which runs Halo's own fused GLU combine instead. A Halo spec patches the dense and shared-expert MLPs, which survive EP ([EP behavior](#ep--cp--tp--pp-behavior)). Forced off, even when requested, wherever upstream's swap would reach [routed experts Halo does not wrap](#routed-experts) |
 | `geglu` | On | Gemma 4. Served by Halo's spec on the always-on dense `Gemma4TextMLP`, which survives the EP layer, so it is not forced off under EP |
 | `cross_entropy` | On | Keeps logits for metrics. Always Halo's scoped patch. Force-off under TP, CP and PP, and defaulted off when the config explicitly requests `fused_linear_cross_entropy` (the two are mutually exclusive; setting both explicitly raises) |
-| `fused_linear_cross_entropy` | Off (On for Zaya, DeepSeek-V4, GLM-4.7-Flash and text-only Nemotron-H) | Fuses lm_head + CE, no logits materialization. Mutually exclusive with `cross_entropy`. Force-off under TP and PP, [under a multimodal wrapper](#fused-loss-under-a-multimodal-wrapper) and on a prefix LM (PaliGemma, same section); under CP the [Ulysses wrapper](../parallelism/context-parallelism.md#fused-head-loss) runs it instead of the model's head |
+| `fused_linear_cross_entropy` | Off (On for Zaya, DeepSeek-V4, GLM-4.7-Flash, text-only Nemotron-H and GptOss) | Fuses lm_head + CE, no logits materialization. Mutually exclusive with `cross_entropy`. Force-off under TP and PP, [under a multimodal wrapper](#fused-loss-under-a-multimodal-wrapper) and on a prefix LM (PaliGemma, same section); under CP the [Ulysses wrapper](../parallelism/context-parallelism.md#fused-head-loss) runs it instead of the model's head |
 
 Precedence is generic defaults < per-model defaults < user keys, and user keys win except over the TP/CP
 force-offs ([below](#ep--cp--tp--pp-behavior)), the wrapper and prefix-LM force-offs, the
 [routed-experts](#routed-experts) force-off and the `layer_norm` force-off, which overwrite an explicit `true`.
 
 Per-model defaults are read off each applier's own signature (`_PER_MODEL_DEFAULTS`), derived from the spec's
-`flce_default`, set by the four large-vocabulary families above and nothing else.
+`flce_default`, set by the five large-vocabulary families above and nothing else.
 
 Halo overrides two library defaults. It turns TRL's `use_liger_kernel=False` to `True` through
 `_TOOLKIT_DEFAULTS` in `halo/configs/parser.py`. It reverses Liger's `fused_linear_cross_entropy=True,
@@ -400,7 +400,9 @@ loss path's memory saving.
 
 Upstream Liger's `gpt_oss` applier accepts a `swiglu` flag but has no patch block for it: GptOss's custom
 clamped/interleaved expert FFN has no standard-SwiGLU equivalent, so `swiglu` is a no-op at any value and
-defaults off. FLCE is supported ([measured](#crossentropy-vs-fusedlinearcrossentropy)).
+defaults off. FLCE is the default ([measured](#crossentropy-vs-fusedlinearcrossentropy): 2.4–3.4% faster at
+4k–16k with 15–16.5 GiB lower peak). `fused_linear_cross_entropy: false` with `cross_entropy: true` in
+`liger_kernel_config` keeps the logits, and with them the entropy metric.
 
 The effective options are `rope`, `cross_entropy`, `fused_linear_cross_entropy` and `rms_norm`. Halo's spec
 serves the last with Gemma's casting mode (`GptOssRMSNorm` multiplies its weight in fp32 before the cast
