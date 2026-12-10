@@ -14,10 +14,10 @@ import torch.nn.functional as F
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
-from fla.ops.simple_gla import chunk_simple_gla
 from torch import nn
 
 from halo.kernels.grouped_gated_norm import grouped_gated_rms_norm
+from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -99,31 +99,26 @@ def _fla_chunk_scan(
     hidden_states, dt, A, B, C, D, dt_bias, initial_states, dt_softplus, dt_limit, layout, output_final_state
 ):
     """The scan as fla's scalar-gated linear attention: per head ``q = C``, ``k = B``, ``v = x·dt``, log gate ``A·dt``,
-    scale 1, then ``D·x``. Documents of a ``layout`` each start from a zero state. fla's state needs one key per value
-    head, so a group's B and C repeat over its heads. Returns the fp32 output and, if asked, the ``[batch, heads,
-    head_dim, state]`` state past the last token."""
+    scale 1, then ``D·x``, with each group's B and C shared by its heads. Documents of a ``layout`` each start from a
+    zero state. Returns the fp32 output and, if asked, the ``[batch, heads, head_dim, state]`` state past the last
+    token."""
     batch, length, heads, head_dim = hidden_states.shape
-    heads_per_group = heads // B.shape[2]
     dt = _resolve_time_step(dt, dt_bias, dt_softplus, dt_limit)
-    q, k = (
-        tensor.repeat_interleave(heads_per_group, dim=2, output_size=heads).to(FLA_SCAN_INPUT_DTYPE)
-        for tensor in (C, B)
-    )
+    q, k = (tensor.to(FLA_SCAN_INPUT_DTYPE) for tensor in (C, B))
     v = scaled_value(hidden_states, dt, FLA_SCAN_INPUT_DTYPE)
     g = A.float() * dt
     bounds = {}
     if layout is not None:
         q, k, v, g = (tensor.flatten(0, 1)[None] for tensor in (q, k, v, g))
         bounds = {"cu_seqlens": layout.cu_seqlens, "cu_seqlens_cpu": layout.cu_seqlens_cpu}
-    output, final_state = chunk_simple_gla(
+    output, final_state = grouped_chunk_scan(
         q,
         k,
         v,
         g,
-        scale=1.0,
+        1.0,
         initial_state=None if initial_states is None else initial_states.float(),
         output_final_state=output_final_state,
-        state_v_first=True,
         **bounds,
     )
     return ssd_skip(output.view(batch, length, heads, head_dim), hidden_states, D), final_state

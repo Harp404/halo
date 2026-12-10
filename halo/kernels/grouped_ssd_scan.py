@@ -1,0 +1,270 @@
+"""Mamba-2's SSD scan with grouped keys: fla's scalar-gated chunked linear attention, whose value heads each read their
+group's shared query and key rather than a per-head copy. fla's output and gradient kernels take ``HV`` value heads
+over ``H`` key heads already; its two state kernels do not, so they are here with the key read at ``head // (HV //
+H)``, adapted from fla's ``chunk_fwd_kernel_h`` and ``chunk_bwd_kernel_dh`` (MIT, Songlin Yang, Yu Zhang, Zhiyuan Li),
+scalar gate only. States are stored ``[value, key]`` per head, as fla's ``state_v_first``."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv, chunk_fwd_o
+from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, prepare_chunk_offsets
+from fla.ops.utils.constant import RCP_LN2
+from fla.ops.utils.op import unflatten_program_id
+from torch.autograd.function import once_differentiable
+
+# fla's chunk length for the scalar-gated scan.
+_CHUNK = 64
+_STATE_CONFIGS = [
+    triton.Config({"BK": block_k, "BV": block_v}, num_warps=warps, num_stages=stages)
+    for block_k in (32, 64)
+    for block_v in (32, 64)
+    for warps in (2, 4, 8)
+    for stages in (2, 3)
+]
+
+
+@triton.jit
+def _sequence(i_n, cu_seqlens, chunk_offsets, T, BT: tl.constexpr, IS_VARLEN: tl.constexpr):
+    if IS_VARLEN:
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        T = tl.load(cu_seqlens + i_n + 1).to(tl.int64) - bos
+        boh = tl.load(chunk_offsets + i_n).to(tl.int64)
+    else:
+        bos = i_n * T
+        boh = i_n * tl.cdiv(T, BT)
+    return bos, T, boh
+
+
+@triton.heuristics(
+    {
+        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
+        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)
+@triton.autotune(configs=_STATE_CONFIGS, key=["H", "HV", "K", "V", "BT"])
+@triton.jit(do_not_specialize=["T"])
+def _grouped_fwd_h_kernel(
+    k,
+    v,
+    g,
+    h,
+    h0,
+    ht,
+    cu_seqlens,
+    chunk_offsets,
+    T,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    STORE_FINAL_STATE: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+):
+    """The state before each chunk of one value head: ``h <- h * 2^g_last + k^T (v * 2^(g_last - g))``."""
+    i_k, i_v, i_nh = unflatten_program_id(tl.cdiv(K, BK), tl.cdiv(V, BV))
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+    bos, T, boh = _sequence(i_n, cu_seqlens, chunk_offsets, T, BT, IS_VARLEN)
+    o_k = i_k * BK + tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_state = (o_v[:, None] < V) & (o_k[None, :] < K)
+    b_h = tl.zeros([BK, BV], dtype=tl.float32)
+    if USE_INITIAL_STATE:
+        b_h = tl.trans(tl.load(h0 + i_nh * K * V + o_v[:, None] * K + o_k[None, :], mask=m_state, other=0.0))
+        b_h = b_h.to(tl.float32)
+    for i_t in range(tl.cdiv(T, BT)):
+        i_t = i_t.to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
+        m_t = o_t < T
+        p_h = h + ((boh + i_t) * HV + i_hv) * K * V + o_v[:, None] * K + o_k[None, :]
+        tl.store(p_h, tl.trans(b_h).to(p_h.dtype.element_ty), mask=m_state)
+        b_k = tl.load(
+            k + (bos * H + i_h) * K + o_k[:, None] + o_t[None, :] * (H * K),
+            mask=(o_k[:, None] < K) & m_t[None, :],
+            other=0.0,
+        )
+        b_v = tl.load(
+            v + (bos * HV + i_hv) * V + o_t[:, None] * (HV * V) + o_v[None, :],
+            mask=m_t[:, None] & (o_v[None, :] < V),
+            other=0.0,
+        )
+        last = tl.minimum((i_t + 1) * BT, T) - 1
+        b_g_last = tl.load(g + (bos + last) * HV + i_hv)
+        b_g = tl.load(g + (bos + o_t) * HV + i_hv, mask=m_t, other=0.0)
+        b_h *= tl.exp2(b_g_last)
+        b_v = (b_v * tl.exp2(b_g_last - b_g)[:, None]).to(b_v.dtype)
+        b_h = tl.dot(b_k, b_v, b_h)
+    if STORE_FINAL_STATE:
+        p_ht = ht + i_nh * K * V + o_v[:, None] * K + o_k[None, :]
+        tl.store(p_ht, tl.trans(b_h).to(p_ht.dtype.element_ty), mask=m_state)
+
+
+@triton.heuristics(
+    {
+        "STORE_INITIAL_STATE_GRADIENT": lambda args: args["dh0"] is not None,
+        "USE_FINAL_STATE_GRADIENT": lambda args: args["dht"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)
+@triton.autotune(configs=_STATE_CONFIGS, key=["H", "HV", "K", "V", "BT"])
+@triton.jit(do_not_specialize=["T", "scale"])
+def _grouped_bwd_dh_kernel(
+    q,
+    g,
+    do,
+    dh,
+    dht,
+    dh0,
+    cu_seqlens,
+    chunk_offsets,
+    scale,
+    T,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    STORE_INITIAL_STATE_GRADIENT: tl.constexpr,
+    USE_FINAL_STATE_GRADIENT: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+):
+    """The state's gradient past each chunk of one value head, last chunk first:
+    ``dh <- dh * 2^g_last + (q * scale * 2^g)^T do``."""
+    i_k, i_v, i_nh = unflatten_program_id(tl.cdiv(K, BK), tl.cdiv(V, BV))
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+    bos, T, boh = _sequence(i_n, cu_seqlens, chunk_offsets, T, BT, IS_VARLEN)
+    o_k = i_k * BK + tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_state = (o_v[:, None] < V) & (o_k[None, :] < K)
+    b_dh = tl.zeros([BK, BV], dtype=tl.float32)
+    if USE_FINAL_STATE_GRADIENT:
+        b_dh += tl.trans(tl.load(dht + i_nh * K * V + o_v[:, None] * K + o_k[None, :], mask=m_state, other=0.0))
+    for i_t in range(tl.cdiv(T, BT) - 1, -1, -1):
+        i_t = i_t.to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
+        m_t = o_t < T
+        p_dh = dh + ((boh + i_t) * HV + i_hv) * K * V + o_v[:, None] * K + o_k[None, :]
+        tl.store(p_dh, tl.trans(b_dh).to(p_dh.dtype.element_ty), mask=m_state)
+        b_q = tl.load(
+            q + (bos * H + i_h) * K + o_k[:, None] + o_t[None, :] * (H * K),
+            mask=(o_k[:, None] < K) & m_t[None, :],
+            other=0.0,
+        )
+        b_do = tl.load(
+            do + (bos * HV + i_hv) * V + o_t[:, None] * (HV * V) + o_v[None, :],
+            mask=m_t[:, None] & (o_v[None, :] < V),
+            other=0.0,
+        )
+        last = tl.minimum((i_t + 1) * BT, T) - 1
+        b_g = tl.load(g + (bos + o_t) * HV + i_hv, mask=m_t, other=0.0)
+        b_q = (b_q * scale * tl.exp2(b_g)[None, :]).to(b_q.dtype)
+        b_dh *= tl.exp2(tl.load(g + (bos + last) * HV + i_hv))
+        b_dh = tl.dot(b_q, b_do.to(b_q.dtype), b_dh)
+    if STORE_INITIAL_STATE_GRADIENT:
+        p_dh0 = dh0 + i_nh * K * V + o_v[:, None] * K + o_k[None, :]
+        tl.store(p_dh0, tl.trans(b_dh).to(p_dh0.dtype.element_ty), mask=m_state)
+
+
+def _bounds(cu_seqlens, cu_seqlens_cpu, batch: int, length: int):
+    """(sequences, chunks, chunk offsets, chunk indices) for fla's kernels."""
+    if cu_seqlens is None:
+        return batch, batch * triton.cdiv(length, _CHUNK), None, None
+    chunk_offsets = prepare_chunk_offsets(cu_seqlens, _CHUNK)
+    chunk_indices = prepare_chunk_indices(cu_seqlens, _CHUNK, cu_seqlens_cpu=cu_seqlens_cpu)
+    return len(cu_seqlens) - 1, len(chunk_indices), chunk_offsets, chunk_indices
+
+
+def _state_grid(K: int, V: int, sequences: int, heads: int):
+    return lambda meta: (triton.cdiv(K, meta["BK"]) * triton.cdiv(V, meta["BV"]) * sequences * heads,)
+
+
+def _forward_states(k, v, g, h0, output_final_state, cu_seqlens, layout, dtype):
+    batch, length, key_heads, K = k.shape
+    value_heads, V = v.shape[2:]
+    sequences, chunks, chunk_offsets, _ = layout
+    rows = 1 if cu_seqlens is not None else batch
+    h = k.new_empty(rows, chunks // rows, value_heads, V, K, dtype=dtype)
+    ht = k.new_empty(sequences, value_heads, V, K, dtype=torch.float32) if output_final_state else None
+    _grouped_fwd_h_kernel[_state_grid(K, V, sequences, value_heads)](
+        k, v, g, h, h0, ht, cu_seqlens, chunk_offsets, length, H=key_heads, HV=value_heads, K=K, V=V, BT=_CHUNK
+    )
+    return h, ht
+
+
+class _GroupedChunkScan(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, g, scale, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu):
+        batch, length = q.shape[:2]
+        layout = _bounds(cu_seqlens, cu_seqlens_cpu, batch, length)
+        chunk_indices = layout[3]
+        g = chunk_local_cumsum(g, chunk_size=_CHUNK, scale=RCP_LN2, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+        h, final_state = _forward_states(k, v, g, initial_state, output_final_state, cu_seqlens, layout, k.dtype)
+        o = chunk_fwd_o(q, k, v, h, g=g, scale=scale, state_v_first=True, cu_seqlens=cu_seqlens,
+                        chunk_size=_CHUNK, chunk_indices=chunk_indices)  # fmt: skip
+        ctx.save_for_backward(q, k, v, g, initial_state)
+        ctx.scale, ctx.cu_seqlens, ctx.layout = scale, cu_seqlens, layout
+        return o.to(q.dtype), final_state
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, do, dht):
+        q, k, v, g, initial_state = ctx.saved_tensors
+        scale, cu_seqlens, layout = ctx.scale, ctx.cu_seqlens, ctx.layout
+        sequences, _, chunk_offsets, chunk_indices = layout
+        K, V, key_heads, value_heads = q.shape[-1], v.shape[-1], q.shape[2], v.shape[2]
+        do = do.contiguous()
+        h, _ = _forward_states(k, v, g, initial_state, False, cu_seqlens, layout, torch.float32)
+        dh = torch.empty_like(h)
+        dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else None
+        _grouped_bwd_dh_kernel[_state_grid(K, V, sequences, value_heads)](
+            q, g, do, dh, dht, dh0, cu_seqlens, chunk_offsets, scale, q.shape[1],
+            H=key_heads, HV=value_heads, K=K, V=V, BT=_CHUNK,
+        )  # fmt: skip
+        bounds = {
+            "state_v_first": True,
+            "cu_seqlens": cu_seqlens,
+            "chunk_size": _CHUNK,
+            "chunk_indices": chunk_indices,
+        }
+        dq, dk, _, dg = chunk_bwd_dqkwg(q, k, v, do, h, dh, g=g, scale=scale, **bounds)
+        dv = chunk_bwd_dv(q, k, do, dh, g=g, scale=scale, **bounds)
+        dg = chunk_local_cumsum(
+            dg, chunk_size=_CHUNK, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+        )
+        return dq.to(q), dk.to(k), dv.to(v), dg.to(g), None, dh0, None, None, None
+
+
+def grouped_chunk_scan(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.Tensor | None = None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """fla's ``chunk_simple_gla`` with ``state_v_first`` for ``[B, T, H, K]`` ``q`` and ``k`` shared by groups of the
+    ``HV`` value heads of ``[B, T, HV, V]`` ``v`` and ``[B, T, HV]`` log gate ``g``; ``B`` is 1 with ``cu_seqlens``.
+    Returns the ``[B, T, HV, V]`` output and, if asked, the fp32 ``[N, HV, V, K]`` state past each sequence."""
+    if v.shape[2] % q.shape[2] or k.shape != q.shape or g.shape != v.shape[:3]:
+        raise ValueError(
+            f"The grouped scan takes q and k of one [B, T, H, K] shape whose H divides v's heads, and a gate of v's "
+            f"[B, T, HV]; got q {tuple(q.shape)}, k {tuple(k.shape)}, v {tuple(v.shape)}, g {tuple(g.shape)}."
+        )
+    if cu_seqlens is not None and q.shape[0] != 1:
+        raise ValueError(f"Variable-length rows come flattened into one batch row; got {q.shape[0]}.")
+    q, k, v, g = (tensor.contiguous() for tensor in (q, k, v, g))
+    return _GroupedChunkScan.apply(q, k, v, g, scale, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu)

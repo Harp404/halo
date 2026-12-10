@@ -1,19 +1,20 @@
-4 files already formatted
 #!/usr/bin/env python
 """Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel and fla's scan, whose packed path and
 recompute only run here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals
-upstream's, fla's scan equals it to bf16 operands, the gated norm and SSD kernels equal their eager forms, and the
-recompute stays under its per-token memory bar."""
+upstream's, fla's scan equals it to bf16 operands, the grouped scan equals fla's on per-head copies, the gated norm and
+SSD kernels equal their eager forms, and the recompute stays under its per-token memory bar."""
 
 import functools
 import statistics
 import time
 
 import torch
+from fla.ops.simple_gla import chunk_simple_gla
 from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -248,6 +249,53 @@ def test_the_ssd_kernels_equal_their_eager_forms(device: torch.device) -> None:
         assert fro_rel_err(ours.float(), theirs.float()) <= (1e-6 if name in ("ddt", "dD") else 0.0), name
 
 
+def _scan_results(grouped: bool, q, k, v, g, initial_state=None, cu_seqlens=None) -> list[torch.Tensor]:
+    leaves = [tensor.clone().requires_grad_(True) for tensor in (q, k, v, g)]
+    if initial_state is not None:
+        leaves.append(initial_state.clone().requires_grad_(True))
+    q, k, v, g = leaves[:4]
+    arguments = {
+        "initial_state": leaves[4] if initial_state is not None else None,
+        "output_final_state": initial_state is not None,
+        "cu_seqlens": cu_seqlens,
+    }
+    if grouped:
+        output, final_state = grouped_chunk_scan(q, k, v, g, 1.0, **arguments)
+    else:
+        group = v.shape[2] // q.shape[2]
+        q, k = q.repeat_interleave(group, dim=2), k.repeat_interleave(group, dim=2)
+        output, final_state = chunk_simple_gla(q, k, v, g, scale=1.0, state_v_first=True, **arguments)
+    loss = output.float().pow(2).sum() + (0 if final_state is None else final_state.pow(2).sum())
+    loss.backward()
+    return [output.detach(), *([] if final_state is None else [final_state.detach()]), *(leaf.grad for leaf in leaves)]
+
+
+def test_the_grouped_scan_equals_flas(device: torch.device, case: str) -> None:
+    """Bit-equal to fla's scan on per-head copies of the group's query and key: the state kernels are fla's with the
+    key read by group, and every other kernel is fla's own."""
+    config = NEMOTRON_H_RELEASE_TEXT_CONFIG
+    key_heads, value_heads = config["n_groups"], config["mamba_num_heads"]
+    key_dim, value_dim = config["ssm_state_size"], config["mamba_head_dim"]
+    batch, tokens = (2, 1000) if case == "state" else (1, _ROW_TOKENS)
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+
+    def draw(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, generator=generator, device=device, dtype=dtype)
+
+    q, k = (0.3 * draw(batch, tokens, key_heads, key_dim) for _ in range(2))
+    v = draw(batch, tokens, value_heads, value_dim)
+    g = -0.2 * torch.rand(batch, tokens, value_heads, generator=generator, device=device)
+    arguments = {}
+    if case == "state":
+        arguments["initial_state"] = 0.1 * draw(batch, value_heads, value_dim, key_dim, dtype=torch.float32)
+    if case == "documents":
+        arguments["cu_seqlens"] = torch.tensor([0, *_DOCUMENTS["skewed"]]).cumsum(0).to(device)
+    grouped = _scan_results(True, q, k, v, g, **arguments)
+    stock = _scan_results(False, q, k, v, g, **arguments)
+    for index, (ours, theirs) in enumerate(zip(grouped, stock, strict=True)):
+        assert torch.equal(ours, theirs), f"{case}: result {index} differs"
+
+
 def _checkpointed(block, use_reentrant: bool | None):
     """The layer's own checkpoint path, as a trainer enables it."""
     block.gradient_checkpointing = use_reentrant is not None
@@ -335,6 +383,12 @@ def run(ctx):
     record_check(
         checks, "the_fla_scan_equals_upstreams", lambda: test_the_fla_scan_equals_upstreams(device, stock_scan)
     )
+    for case in ("row", "documents", "state"):
+        record_check(
+            checks,
+            f"the_grouped_scan_equals_flas[{case}]",
+            functools.partial(test_the_grouped_scan_equals_flas, device, case),
+        )
     record_check(
         checks, "the_gated_norm_kernel_equals_upstreams", lambda: test_the_gated_norm_kernel_equals_upstreams(device)
     )
