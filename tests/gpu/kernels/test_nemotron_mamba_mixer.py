@@ -14,7 +14,12 @@ from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
-from halo.kernels.gated_delta_backward import register_torch_gated_backward
+from halo.kernels.gated_delta_backward import (
+    chunk_bwd_dqkwg_torch,
+    register_torch_gated_backward,
+    uses_torch_gated_backward,
+)
+from halo.kernels import grouped_ssd_scan
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.families import nemotron_h
@@ -44,6 +49,9 @@ _FP32_SCAN = 1e-5
 _FLA_SCAN = 1e-2
 # The gate's gradient summed over key blocks in another order (measured 1.5e-7).
 _GATE_GRADIENT_ORDER = 1e-6
+# The grouped query/key gradient kernel against Halo's torch form, which sums in another order (measured at most 3.8e-5
+# on H200); a miscompile like fla #640's moves dk and dg by order one.
+_GROUPED_DQKWG = 2e-4
 # The fused mixer against upstream's forward on the scan patch and gated norm kernel, gradients rounding to bf16 once
 # where that path rounds twice (measured at most 1.7e-3).
 _FUSED_MIXER = 5e-3
@@ -304,10 +312,15 @@ def test_the_grouped_scan_equals_flas(device: torch.device, case: str) -> None:
         arguments["cu_seqlens"] = torch.tensor([0, *_DOCUMENTS["skewed"]]).cumsum(0).to(device)
     grouped = _scan_results(True, q, k, v, g, **arguments)
     stock = _scan_results(False, q, k, v, g, **arguments)
-    # Output, then the final state when carried, then the gradients of q, k, v and g.
-    gate_gradient = 5 if case == "state" else 4
+    # Output, then the final state when carried, then the gradients of q, k, v and g. Where fla's reference takes
+    # Halo's torch query/key gradient, q, k and g's gradients sum in another order than the grouped kernel's.
+    first_gradient = 2 if case == "state" else 1
+    gradients_of = dict(zip(("q", "k", "v", "g"), range(first_gradient, first_gradient + 4)))
+    torch_order = uses_torch_gated_backward()
     for index, (ours, theirs) in enumerate(zip(grouped, stock, strict=True)):
-        if index == gate_gradient:
+        if torch_order and index in (gradients_of["q"], gradients_of["k"], gradients_of["g"]):
+            assert fro_rel_err(ours, theirs) <= _GROUPED_DQKWG, f"{case}: result {index} against the torch form"
+        elif index == gradients_of["g"]:
             assert fro_rel_err(ours, theirs) <= _GATE_GRADIENT_ORDER, f"{case}: the gate's gradient"
         else:
             assert torch.equal(ours, theirs), f"{case}: result {index} differs"
@@ -358,6 +371,43 @@ def test_a_replayed_recompute_equals_a_full_one(device: torch.device) -> None:
     for name, ours in replayed.items():
         bar = _CONV_WEIGHT_RUN_TO_RUN if name.endswith("conv1d.weight") else 0.0
         assert fro_rel_err(ours.float(), full[name].float()) <= bar, name
+
+
+def test_every_grouped_dqkwg_config_equals_the_torch_form(device: torch.device, packed: bool) -> None:
+    """Each launch configuration the autotuner may pick, against Halo's torch query/key gradient: fla refuses its own
+    kernel on Hopper under Triton [3.4.0, 3.7.1) for a codegen fault, so this one is checked config by config, rows
+    and packed documents."""
+    config = NEMOTRON_H_RELEASE_TEXT_CONFIG
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    shape = (1, _ROW_TOKENS)
+    q, k = (0.3 * torch.randn(*shape, config["n_groups"], config["ssm_state_size"], generator=generator, device=device,
+                              dtype=torch.bfloat16) for _ in range(2))  # fmt: skip
+    v = torch.randn(*shape, config["mamba_num_heads"], config["mamba_head_dim"], generator=generator, device=device,
+                    dtype=torch.bfloat16)  # fmt: skip
+    g = -0.2 * torch.rand(*shape, config["mamba_num_heads"], generator=generator, device=device)
+    cu_seqlens = torch.tensor([0, *_DOCUMENTS["skewed"]]).cumsum(0).to(device) if packed else None
+    autotuner = grouped_ssd_scan._grouped_bwd_dqkwg_kernel.fn
+    grouped, configs = grouped_ssd_scan._grouped_dqkwg, autotuner.configs
+
+    def torch_form(q, k, v, do, h, dh, g, scale, cu_seqlens, _chunks, chunk_indices):
+        dq, dk, _, dg = chunk_bwd_dqkwg_torch(
+            q, k, v, do, h, dh, g=g, scale=scale, state_v_first=True, cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )  # fmt: skip
+        return dq, dk, dg
+
+    try:
+        grouped_ssd_scan._grouped_dqkwg = torch_form
+        reference = _scan_results(True, q, k, v, g, cu_seqlens=cu_seqlens)
+        grouped_ssd_scan._grouped_dqkwg = grouped
+        for launch in configs:
+            autotuner.configs, autotuner.cache = [launch], {}
+            ours = _scan_results(True, q, k, v, g, cu_seqlens=cu_seqlens)
+            for name, mine, theirs in zip(("o", "dq", "dk", "dv", "dg"), ours, reference, strict=True):
+                assert fro_rel_err(mine.float(), theirs.float()) <= _GROUPED_DQKWG, f"{launch}: {name}"
+    finally:
+        grouped_ssd_scan._grouped_dqkwg = grouped
+        autotuner.configs, autotuner.cache = configs, {}
 
 
 def _checkpointed(block, use_reentrant: bool | None):
@@ -449,6 +499,12 @@ def run(ctx):
     record_check(
         checks, "the_fla_scan_equals_upstreams", lambda: test_the_fla_scan_equals_upstreams(device, stock_scan)
     )
+    for packed in (False, True):
+        record_check(
+            checks,
+            f"every_grouped_dqkwg_config_equals_the_torch_form[packed={packed}]",
+            functools.partial(test_every_grouped_dqkwg_config_equals_the_torch_form, device, packed),
+        )
     for case in ("row", "documents", "state"):
         record_check(
             checks,

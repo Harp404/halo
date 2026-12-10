@@ -3,7 +3,8 @@ group's shared query and key rather than a per-head copy. fla's output kernels t
 heads already; its two state kernels do not, and its query and key gradient writes one copy per value head, so those
 three are here, adapted from fla's ``chunk_fwd_kernel_h``, ``chunk_bwd_kernel_dh`` and ``chunk_bwd_kernel_dqkwg``
 (MIT, Songlin Yang, Yu Zhang, Zhiyuan Li), scalar gate only. States are stored ``[value, key]`` per head, as fla's
-``state_v_first``."""
+``state_v_first``. Unlike fla's query/key gradient, which fla refuses on Hopper under Triton [3.4.0, 3.7.1) for a
+codegen fault (fla #640), this one runs there too: every launch configuration equals Halo's torch form on SM90."""
 
 from __future__ import annotations
 
@@ -16,7 +17,6 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import unflatten_program_id
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.gated_delta_backward import chunk_bwd_dqkwg_torch, uses_torch_gated_backward
 
 # fla's chunk length for the scalar-gated scan.
 _CHUNK = 64
@@ -188,6 +188,8 @@ def _grouped_bwd_dh_kernel(
         for stages in (2, 3)
     ],
     key=["H", "HV", "K", "V", "BT"],
+    # A trial at another block width leaves partial sums in slots the chosen width never writes.
+    reset_to_zero=["dg"],
 )
 @triton.jit(do_not_specialize=["T"])
 def _grouped_bwd_dqkwg_kernel(
@@ -356,12 +358,7 @@ def grouped_scan_backward(q, k, v, scale, initial_state, cu_seqlens, context, do
         H=key_heads, HV=value_heads, K=K, V=V, BT=_CHUNK,
     )  # fmt: skip
     bounds = {"state_v_first": True, "cu_seqlens": cu_seqlens, "chunk_size": _CHUNK, "chunk_indices": chunk_indices}
-    if uses_torch_gated_backward():
-        # Where fla refuses its Triton kernel, which this one follows: Halo's torch form, called directly so the
-        # backward needs no fla backend registered by a model load.
-        dq, dk, _, dg = chunk_bwd_dqkwg_torch(q, k, v, do, h, dh, g=g, scale=scale, **bounds)
-    else:
-        dq, dk, dg = _grouped_dqkwg(q, k, v, do, h, dh, g, scale, cu_seqlens, layout[1], chunk_indices)
+    dq, dk, dg = _grouped_dqkwg(q, k, v, do, h, dh, g, scale, cu_seqlens, layout[1], chunk_indices)
     dv = chunk_bwd_dv(q, k, do, dh, g=g, scale=scale, **bounds)
     dg = chunk_local_cumsum(dg, chunk_size=_CHUNK, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     return dq, dk, dv, dg, dh0
