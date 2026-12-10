@@ -18,6 +18,7 @@ from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -40,6 +41,13 @@ _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
 # fla's bf16 operands against upstream's fp32 scan, output and every gradient; measured at most 4.3e-3.
 _FLA_SCAN = 1e-2
+# The gate's gradient summed over key blocks in another order (measured 1.5e-7).
+_GATE_GRADIENT_ORDER = 1e-6
+# The fused mixer against upstream's forward on the scan patch and gated norm kernel, gradients rounding to bf16 once
+# where that path rounds twice (measured at most 1.7e-3).
+_FUSED_MIXER = 5e-3
+# The conv's weight gradient sums in a nondeterministic order (measured 5e-5 between identical runs).
+_CONV_WEIGHT_RUN_TO_RUN = 1e-3
 # The gated norm's kernel against upstream's eager form on the scan's fp32 output: fp32 against fp32, summed apart;
 # the bf16 gate gradient flips an occasional rounding on those last bits (measured 1.5e-5).
 _GATED_NORM = 1e-5
@@ -122,10 +130,12 @@ def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, sto
     )
     lengths = _DOCUMENTS["even"]
     try:
-        block = _block(device)
+        mixer = _block(device).mixer
         try:
             with torch.no_grad():
-                block(_hidden(sum(lengths), device), seq_idx=_seq_idx(lengths, device))
+                nemotron_h.UPSTREAM_MAMBA2_MIXER_FORWARD(
+                    mixer, _hidden(sum(lengths), device), seq_idx=_seq_idx(lengths, device)
+                )
         except ValueError as error:
             assert "keep packed sequences apart" in str(error), error
         else:
@@ -146,7 +156,8 @@ def _grouped_body(
 
 
 def _captured_scan_inputs(device: torch.device) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict]:
-    """The scan's inputs from one forward of the block: tensors, ``A`` and the remaining arguments."""
+    """The scan's inputs from one forward of upstream's mixer, which a training row's fused path bypasses: tensors,
+    ``A`` and the remaining arguments."""
     block = _block(device)
     captured: dict[str, torch.Tensor] = {}
     scan = nemotron_modeling.mamba2_chunk_scan
@@ -159,7 +170,7 @@ def _captured_scan_inputs(device: torch.device) -> tuple[dict[str, torch.Tensor]
     nemotron_modeling.mamba2_chunk_scan = capture
     try:
         with torch.no_grad():
-            block(_hidden(_ROW_TOKENS, device))
+            nemotron_h.UPSTREAM_MAMBA2_MIXER_FORWARD(block.mixer, block.norm(_hidden(_ROW_TOKENS, device)))
     finally:
         nemotron_modeling.mamba2_chunk_scan = scan
     A, kwargs = captured.pop("arguments")
@@ -271,8 +282,8 @@ def _scan_results(grouped: bool, q, k, v, g, initial_state=None, cu_seqlens=None
 
 
 def test_the_grouped_scan_equals_flas(device: torch.device, case: str) -> None:
-    """Bit-equal to fla's scan on per-head copies of the group's query and key: the state kernels are fla's with the
-    key read by group, and every other kernel is fla's own."""
+    """Bit-equal to fla's scan on per-head copies of the group's query and key, the state and query/key-gradient
+    kernels being fla's with the key read by group; the gate's gradient sums its key blocks in another order."""
     config = NEMOTRON_H_RELEASE_TEXT_CONFIG
     key_heads, value_heads = config["n_groups"], config["mamba_num_heads"]
     key_dim, value_dim = config["ssm_state_size"], config["mamba_head_dim"]
@@ -292,8 +303,55 @@ def test_the_grouped_scan_equals_flas(device: torch.device, case: str) -> None:
         arguments["cu_seqlens"] = torch.tensor([0, *_DOCUMENTS["skewed"]]).cumsum(0).to(device)
     grouped = _scan_results(True, q, k, v, g, **arguments)
     stock = _scan_results(False, q, k, v, g, **arguments)
+    # Output, then the final state when carried, then the gradients of q, k, v and g.
+    gate_gradient = 5 if case == "state" else 4
     for index, (ours, theirs) in enumerate(zip(grouped, stock, strict=True)):
-        assert torch.equal(ours, theirs), f"{case}: result {index} differs"
+        if index == gate_gradient:
+            assert fro_rel_err(ours, theirs) <= _GATE_GRADIENT_ORDER, f"{case}: the gate's gradient"
+        else:
+            assert torch.equal(ours, theirs), f"{case}: result {index} differs"
+
+
+def _block_results(block, hidden, **kwargs) -> dict[str, torch.Tensor]:
+    """Output, input gradient and every parameter gradient of one forward and backward."""
+    block.zero_grad(set_to_none=True)
+    hidden = hidden.detach().clone().requires_grad_(True)
+    output = block(hidden, **kwargs)
+    output.backward(torch.ones_like(output))
+    results = {"output": output.detach(), "input": hidden.grad}
+    return results | {name: parameter.grad for name, parameter in block.named_parameters()}
+
+
+def test_the_fused_mixer_equals_upstreams_forward(device: torch.device, lengths: tuple[int, ...] | None) -> None:
+    block = _block(device)
+    with torch.no_grad():
+        block.mixer.D.normal_()
+        block.mixer.norm.weight.normal_(1.0, 0.2)
+    hidden = _hidden(_ROW_TOKENS if lengths is None else sum(lengths), device)
+    kwargs = {} if lengths is None else {"seq_idx": _seq_idx(lengths, device)}
+    fused = _block_results(block, hidden, **kwargs)
+    fused_forward = type(block.mixer).forward
+    type(block.mixer).forward = nemotron_h.UPSTREAM_MAMBA2_MIXER_FORWARD
+    try:
+        upstream = _block_results(block, hidden, **kwargs)
+    finally:
+        type(block.mixer).forward = fused_forward
+    for name, ours in fused.items():
+        assert fro_rel_err(ours.float(), upstream[name].float()) <= _FUSED_MIXER, name
+
+
+def test_a_replayed_recompute_equals_a_full_one(device: torch.device) -> None:
+    """Halo's recompute scope keeps the first pass's projections and scan for the recompute: bit-equal to recomputing,
+    but for the conv weight's run-to-run order."""
+    block = _checkpointed(_block(device), True)
+    hidden = _hidden(_ROW_TOKENS, device)
+    plain = block._gradient_checkpointing_func
+    full = _block_results(block, hidden)
+    block._gradient_checkpointing_func = scoped_checkpoint_func(plain)
+    replayed = _block_results(block, hidden)
+    for name, ours in replayed.items():
+        bar = _CONV_WEIGHT_RUN_TO_RUN if name.endswith("conv1d.weight") else 0.0
+        assert fro_rel_err(ours.float(), full[name].float()) <= bar, name
 
 
 def _checkpointed(block, use_reentrant: bool | None):
@@ -389,6 +447,15 @@ def run(ctx):
             f"the_grouped_scan_equals_flas[{case}]",
             functools.partial(test_the_grouped_scan_equals_flas, device, case),
         )
+    for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["skewed"])):
+        record_check(
+            checks,
+            f"the_fused_mixer_equals_upstreams_forward[{name}]",
+            functools.partial(test_the_fused_mixer_equals_upstreams_forward, device, lengths),
+        )
+    record_check(
+        checks, "a_replayed_recompute_equals_a_full_one", lambda: test_a_replayed_recompute_equals_a_full_one(device)
+    )
     record_check(
         checks, "the_gated_norm_kernel_equals_upstreams", lambda: test_the_gated_norm_kernel_equals_upstreams(device)
     )

@@ -18,9 +18,10 @@ from torch import nn
 
 from halo.kernels.grouped_gated_norm import grouped_gated_rms_norm
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
+from halo.kernels.mamba_scan_norm import mamba_scan_norm, replayed_linear
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -33,6 +34,9 @@ logger = logging.getLogger(__name__)
 _MAX_PADDED_AREA = 1.25
 # fla's operand dtype for C, B and x·dt; its kernels accumulate in fp32, and the gate and state stay fp32.
 FLA_SCAN_INPUT_DTYPE = torch.bfloat16
+# Device share up to which a checkpoint's first pass keeps a Mamba layer's projections, scan and norm outputs for its
+# recompute to replay; past it the recompute computes them again. EP's dropless routing needs the headroom.
+REPLAY_BUDGET_FRACTION = 0.75
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
@@ -268,6 +272,92 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+def _takes_fused_scan(mixer, hidden_states, cache) -> bool:
+    """A training row on CUDA, whose norm groups hold whole heads of a power-of-two size, as the fused kernels read
+    them; a cache's carried state takes upstream's forward and the scan patch."""
+    group_size, head_dim = mixer.norm.group_size, mixer.head_dim
+    return (
+        cache is None
+        and hidden_states.is_cuda
+        and group_size % head_dim == 0
+        and not group_size & (group_size - 1)
+        and not head_dim & (head_dim - 1)
+    )
+
+
+def _replay_slot(mixer, hidden_states) -> tuple[dict | None, bool]:
+    """``(slot, replaying)``: inside a training checkpoint, the layer's replay slot when the recompute finds it filled,
+    or when the first pass can fill it within ``REPLAY_BUDGET_FRACTION`` of the device; ``None`` elsewhere. Plain
+    ``nn.Linear`` projections only, as a replay hands back the projection's output without its adapters' forward."""
+    scope = active_recompute_scope()
+    if scope is None or not scope.grad_enabled:
+        return None, False
+    if type(mixer.in_proj) is not nn.Linear or type(mixer.out_proj) is not nn.Linear:
+        return None, False
+    slot = scope.slot(mixer, "fused_mixer")
+    if scope.is_recompute:
+        return (slot, True) if "projected" in slot else (None, False)
+    tokens = hidden_states.numel() // hidden_states.shape[-1]
+    features = mixer.in_proj.out_features + 2 * mixer.intermediate_size + mixer.out_proj.out_features
+    device = hidden_states.device
+    budget = REPLAY_BUDGET_FRACTION * torch.cuda.get_device_properties(device).total_memory
+    fits = torch.cuda.memory_allocated(device) + tokens * features * hidden_states.element_size() <= budget
+    return (slot, False) if fits else (None, False)
+
+
+def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.Tensor:
+    """Upstream's chunked forward with no cache, from the conv output to the gated norm in one fused op. Inside a
+    training checkpoint the first pass keeps both projections' outputs and the fused op's, and the recompute replays
+    them, so it runs neither GEMM's forward, the scan's nor the norm's again."""
+    dtype = hidden_states.dtype
+    hidden_states = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
+    slot, replaying = _replay_slot(mixer, hidden_states)
+    if replaying:
+        projected = replayed_linear(hidden_states, mixer.in_proj, {"output": slot.pop("projected")})
+    else:
+        projected = mixer.in_proj(hidden_states)
+    gate, conv_input, dt = projected.split([mixer.intermediate_size, mixer.conv_dim, mixer.num_heads], dim=-1)
+    conv = nemotron_modeling.causal_conv1d_fn(
+        conv_input.transpose(1, 2),
+        mixer.conv1d.weight.squeeze(1),
+        mixer.conv1d.bias,
+        activation=mixer.activation,
+        **kwargs,
+    ).transpose(1, 2)
+    conv = nemotron_modeling.apply_mask_to_padding_states(conv, attention_mask)
+    seq_idx = kwargs.get("seq_idx")
+    with torch.autocast(hidden_states.device.type, enabled=False):
+        dt = _resolve_time_step(dt, mixer.dt_bias, True, mixer.time_step_limit)
+        g = -torch.exp(mixer.A_log.float()) * dt
+        layout = None if seq_idx is None else _row_layout(seq_idx)
+        bounds = {}
+        if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
+            bounds = {"cu_seqlens": layout.cu_seqlens, "cu_seqlens_cpu": layout.cu_seqlens_cpu}
+        replay = {}
+        if replaying:
+            replay = {"o": slot.pop("o"), "rstd": slot.pop("rstd"), "y": slot.pop("y")}
+        scan_output = mamba_scan_norm(
+            conv,
+            dt,
+            g,
+            mixer.D,
+            gate,
+            mixer.norm.weight,
+            (mixer.num_heads, mixer.head_dim, mixer.n_groups, mixer.ssm_state_size),
+            mixer.norm.group_size,
+            mixer.norm.variance_epsilon,
+            dtype,
+            replay=replay,
+            **bounds,
+        )
+    if replaying:
+        return replayed_linear(scan_output, mixer.out_proj, {"output": slot.pop("out")})
+    out = mixer.out_proj(scan_output)
+    if slot is not None:
+        slot.update(projected=projected, o=replay["keep_o"], rstd=replay["keep_rstd"], y=replay["keep_y"], out=out)
+    return out
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -279,13 +369,15 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        if _takes_fused_scan(self, hidden_states, cache):
+            return _fused_mixer_forward(self, hidden_states, attention_mask, kwargs)
+        return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
