@@ -9,6 +9,7 @@ import logging
 import multiprocessing
 import os
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -45,6 +46,8 @@ class _EncodeJob:
     append_eos: bool
     truncate: bool
     bounds: tuple[int, ...]
+    # gigatoken's encoder, built and checked once before the fork (find_bulk_encoder), else None.
+    encode: Callable[[list[str]], list[list[int]]] | None
 
 
 # The job a worker reads after the fork, so neither the tokenizer nor the dataset is pickled to it.
@@ -65,12 +68,8 @@ def supports_threaded_encoding(tokenizer: Any) -> bool:
 
 
 def _build_backend_encode(tokenizer: TokenizersBackend):
-    """The ids ``tokenizer(texts, add_special_tokens=False, truncation=False)`` returns: gigatoken's where it
-    reproduces the tokenizer (:func:`find_bulk_encoder`), else from the backend directly, with the backend state that
-    call sets first, then the batch encode it makes."""
-    bulk = find_bulk_encoder(tokenizer)
-    if bulk is not None:
-        return bulk
+    """The ids ``tokenizer(texts, add_special_tokens=False, truncation=False)`` returns, from the backend directly: the
+    backend state that call sets first, then the batch encode it makes."""
     tokenizer.set_truncation_and_padding(
         padding_strategy=PaddingStrategy.DO_NOT_PAD,
         truncation_strategy=TruncationStrategy.DO_NOT_TRUNCATE,
@@ -117,7 +116,7 @@ def _encode_part(part: int, path: str) -> int:
         text_field=job.text_field,
         append_eos=job.append_eos,
         truncate=job.truncate,
-        encode=_build_backend_encode(job.tokenizer),
+        encode=job.encode or _build_backend_encode(job.tokenizer),
     )
     texts = job.dataset.data.column(job.text_field)
     start, stop = job.bounds[part], job.bounds[part + 1]
@@ -225,7 +224,9 @@ def coordinated_encode_text(
             cpus = num_proc or 1
             workers = max(1, min(cpus // THREADS_PER_WORKER, -(-num_rows // BATCH_ROWS)))
             bounds = _bounds_by_text_bytes(dataset.data.column(text_field), workers)
-            job = _EncodeJob(dataset, tokenizer, max_length, text_field, append_eos, truncate, bounds)
+            job = _EncodeJob(
+                dataset, tokenizer, max_length, text_field, append_eos, truncate, bounds, find_bulk_encoder(tokenizer)
+            )
             names = _encode_into(job, cache_file_name, workers, max(1, cpus // workers))
         return _load_parts(names)
 

@@ -151,20 +151,20 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
 def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]] | None:
     """The ids ``tokenizer(texts, add_special_tokens=False)`` gives, from gigatoken's batch encoder, for a tokenizer it
     reproduces on every probe; ``None`` without the package, under ``HALO_GIGATOKEN_HF_ENCODE=0``, or for a tokenizer
-    it cannot load or reproduce, whose ids then stay Hugging Face's."""
+    it cannot load or reproduce, whose ids then stay Hugging Face's. A forked worker may call what the parent found."""
     if gigatoken is None or not env_flag("HALO_GIGATOKEN_HF_ENCODE", True):
         return None
+    probes = _equivalence_probes(tokenizer)
     try:
-        proxy = GigatokenTokenizerProxy(tokenizer)
-        _verify_backend_equivalence(tokenizer, proxy)
+        encoder = gigatoken.Tokenizer(tokenizer)
+        matches = encoder.encode_batch_list(probes) == tokenizer(probes, add_special_tokens=False)["input_ids"]
     except Exception as exc:  # an unsupported tokenizer raises whatever its loader raises; its ids stay HF's
+        matches, reason = False, exc
+    else:
+        reason = "ids differ on the equivalence probes"
+    if not matches:
         logger.info(
-            "Encoding with Hugging Face tokenizers: gigatoken does not reproduce %s (%s).", tokenizer.name_or_path, exc
+            "Encoding with Hugging Face tokenizers: gigatoken does not reproduce %s (%s).", tokenizer.name_or_path, reason
         )
         return None
-    compat = proxy._compat
-
-    def encode(texts: list[str]) -> list[list[int]]:
-        return compat(texts, add_special_tokens=False, return_attention_mask=False)["input_ids"]
-
-    return encode
+    return encoder.encode_batch_list
