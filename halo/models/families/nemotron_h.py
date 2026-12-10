@@ -17,6 +17,8 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from fla.ops.simple_gla import chunk_simple_gla
 from torch import nn
 
+from halo.kernels.grouped_gated_norm import grouped_gated_rms_norm
+from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -36,6 +38,7 @@ UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
 UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
 UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
+UPSTREAM_GATED_NORM_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
@@ -102,12 +105,11 @@ def _fla_chunk_scan(
     batch, length, heads, head_dim = hidden_states.shape
     heads_per_group = heads // B.shape[2]
     dt = _resolve_time_step(dt, dt_bias, dt_softplus, dt_limit)
-    hidden_states = hidden_states.float()
     q, k = (
         tensor.repeat_interleave(heads_per_group, dim=2, output_size=heads).to(FLA_SCAN_INPUT_DTYPE)
         for tensor in (C, B)
     )
-    v = (hidden_states * dt[..., None]).to(FLA_SCAN_INPUT_DTYPE)
+    v = scaled_value(hidden_states, dt, FLA_SCAN_INPUT_DTYPE)
     g = A.float() * dt
     bounds = {}
     if layout is not None:
@@ -124,8 +126,7 @@ def _fla_chunk_scan(
         state_v_first=True,
         **bounds,
     )
-    output = output.float().view(batch, length, heads, head_dim) + D[..., None] * hidden_states
-    return output, final_state
+    return ssd_skip(output.view(batch, length, heads, head_dim), hidden_states, D), final_state
 
 
 def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
@@ -295,6 +296,21 @@ def _patch_mamba_mixer() -> None:
     patch_layer_forward(mixer_cls, forward)
 
 
+def _patch_gated_norm() -> None:
+    """The gated norm as one Triton kernel each way on CUDA, where upstream's runs six fp32 passes over the scan's
+    output; the eager form elsewhere and without a gate."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if gate is None or not hidden_states.is_cuda:
+            return original_forward(self, hidden_states, gate)
+        return grouped_gated_rms_norm(hidden_states, gate, self.weight, self.group_size, self.variance_epsilon)
+
+    norm_cls.forward = forward
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -384,11 +400,15 @@ def apply_nemotron_h_patches() -> None:
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
+    )
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():

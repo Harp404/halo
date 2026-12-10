@@ -1,7 +1,9 @@
+4 files already formatted
 #!/usr/bin/env python
 """Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel and fla's scan, whose packed path and
 recompute only run here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals
-upstream's, fla's scan equals it to bf16 operands, and the recompute stays under its per-token memory bar."""
+upstream's, fla's scan equals it to bf16 operands, the gated norm and SSD kernels equal their eager forms, and the
+recompute stays under its per-token memory bar."""
 
 import functools
 import statistics
@@ -12,6 +14,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -36,6 +39,10 @@ _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
 # fla's bf16 operands against upstream's fp32 scan, output and every gradient; measured at most 4.3e-3.
 _FLA_SCAN = 1e-2
+# The gated norm's kernel against upstream's eager form on the scan's fp32 output: fp32 against fp32, summed apart;
+# the bf16 gate gradient flips an occasional rounding on those last bits (measured 1.5e-5).
+_GATED_NORM = 1e-5
+_GATED_NORM_BF16 = 1e-4
 _GC_GRAD_REL = 5e-3
 # Peak net of the block's gradients, reentrant recompute, with the per-group scan.
 _RECOMPUTE_MB_PER_TOKEN = 0.85
@@ -188,6 +195,59 @@ def test_the_fla_scan_equals_upstreams(device: torch.device, stock_scan) -> None
         assert fro_rel_err(grads[key], upstream_grad) <= _FLA_SCAN, key
 
 
+def _gated_norm_results(norm, x, projected, gate_columns, kernel: bool) -> list[torch.Tensor]:
+    """Output and the gradients of ``x``, the gate (a column slice of ``projected``, as the mixer's split leaves it)
+    and the weight."""
+    x = x.detach().clone().requires_grad_(True)
+    projected = projected.detach().clone().requires_grad_(True)
+    norm.weight.grad = None
+    forward = type(norm).forward if kernel else nemotron_h.UPSTREAM_GATED_NORM_FORWARD
+    output = forward(norm, x, projected[..., :gate_columns])
+    output.float().pow(2).sum().backward()
+    return [output.detach().float(), x.grad, projected.grad[..., :gate_columns], norm.weight.grad.clone()]
+
+
+def test_the_gated_norm_kernel_equals_upstreams(device: torch.device) -> None:
+    norm = _block(device).mixer.norm
+    with torch.no_grad():
+        norm.weight.normal_(1.0, 0.2)
+    features = norm.weight.numel()
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    x = 3 * torch.randn(1, _ROW_TOKENS, features, generator=generator, device=device)
+    projected = torch.randn(1, _ROW_TOKENS, 2 * features, generator=generator, device=device, dtype=torch.bfloat16)
+    eager = _gated_norm_results(norm, x, projected, features, kernel=False)
+    fused = _gated_norm_results(norm, x, projected, features, kernel=True)
+    for name, ours, theirs in zip(("output", "dx", "dgate", "dweight"), fused, eager, strict=True):
+        assert fro_rel_err(ours, theirs) <= (_GATED_NORM_BF16 if name == "dgate" else _GATED_NORM), name
+
+
+def test_the_ssd_kernels_equal_their_eager_forms(device: torch.device) -> None:
+    """Bit-equal on the value and the skip, with x read through the conv split's row stride."""
+    heads, head_dim = 64, 64
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    conv = torch.randn(1, _ROW_TOKENS, 2 * heads * head_dim, generator=generator, device=device, dtype=torch.bfloat16)
+    dt = torch.rand(1, _ROW_TOKENS, heads, generator=generator, device=device)
+    D = torch.randn(heads, generator=generator, device=device, dtype=torch.bfloat16)
+    scan = torch.randn(1, _ROW_TOKENS, heads, head_dim, generator=generator, device=device, dtype=torch.bfloat16)
+    grads = {}
+    for form in ("eager", "kernel"):
+        leaves = [tensor.clone().requires_grad_(True) for tensor in (conv, dt, D, scan)]
+        conv_leaf, dt_leaf, d_leaf, scan_leaf = leaves
+        x = conv_leaf[..., : heads * head_dim].view(1, _ROW_TOKENS, heads, head_dim)
+        if form == "eager":
+            value = (x.float() * dt_leaf[..., None]).to(torch.bfloat16)
+            skip = scan_leaf.float() + d_leaf[..., None] * x.float()
+        else:
+            value, skip = scaled_value(x, dt_leaf, torch.bfloat16), ssd_skip(scan_leaf, x, d_leaf)
+        (value.float().pow(2).sum() + skip.pow(2).sum()).backward()
+        grads[form] = [value.detach(), skip.detach(), *(leaf.grad for leaf in leaves)]
+    for name, ours, theirs in zip(
+        ("value", "skip", "dx", "ddt", "dD", "dscan"), grads["kernel"], grads["eager"], strict=True
+    ):
+        # dt and D sum over head_dim (and D over tokens) in another order.
+        assert fro_rel_err(ours.float(), theirs.float()) <= (1e-6 if name in ("ddt", "dD") else 0.0), name
+
+
 def _checkpointed(block, use_reentrant: bool | None):
     """The layer's own checkpoint path, as a trainer enables it."""
     block.gradient_checkpointing = use_reentrant is not None
@@ -274,6 +334,12 @@ def run(ctx):
     )
     record_check(
         checks, "the_fla_scan_equals_upstreams", lambda: test_the_fla_scan_equals_upstreams(device, stock_scan)
+    )
+    record_check(
+        checks, "the_gated_norm_kernel_equals_upstreams", lambda: test_the_gated_norm_kernel_equals_upstreams(device)
+    )
+    record_check(
+        checks, "the_ssd_kernels_equal_their_eager_forms", lambda: test_the_ssd_kernels_equal_their_eager_forms(device)
     )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):
