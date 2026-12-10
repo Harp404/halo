@@ -1,8 +1,8 @@
-"""Nemotron-H's Mamba mixer from its conv output to its gated norm as one autograd function: the value ``x·dt``, the
-grouped SSD scan, then ``weight * norm_per_group((y + D·x) * silu(gate))`` in one kernel, stored in the projection's
-dtype. Backward inverts the norm and the skip in one kernel and writes the conv output's gradient, ``x``, ``B`` and
-``C`` alike, into one buffer, so no split concatenates it back. One program reduces one norm group of one row, so a
-run is repeatable."""
+"""Nemotron-H's Mamba mixer from in_proj's output to its gated norm as one autograd function: the causal conv, the
+time step, the value ``x·dt``, the grouped SSD scan, then ``weight * norm_per_group((y + D·x) * silu(gate))`` in one
+kernel, stored in the projection's dtype. Backward inverts the norm and the skip in one kernel and writes in_proj's
+output gradient, gate, conv input and time step alike, into one buffer, so no split concatenates it back. One
+program reduces one norm group of one row, so a run is repeatable."""
 
 from __future__ import annotations
 
@@ -69,6 +69,7 @@ def _skip_norm_bwd_kernel(
     x_stride,
     dx_stride,
     gate_stride,
+    dgate_stride,
     features,
     group_size,
     head_dim,
@@ -103,7 +104,7 @@ def _skip_norm_bwd_kernel(
             dgated = dnormalized * rstd - gated * coefficient
             dsummed = dgated * silu
             dgate = dgated * summed * sigmoid * (1.0 + gate * (1.0 - sigmoid))
-            tl.store(dgate_ptr + row * features + cols, dgate.to(dgate_ptr.dtype.element_ty))
+            tl.store(dgate_ptr + row * dgate_stride + cols, dgate.to(dgate_ptr.dtype.element_ty))
             tl.store(do_ptr + row * features + cols, dsummed.to(do_ptr.dtype.element_ty))
             tl.store(dx_ptr + row * dx_stride + cols, (dsummed * d).to(dx_ptr.dtype.element_ty))
             dd += tl.sum(tl.reshape(dsummed * x, (HEADS_PER_GROUP, HEAD_DIM)), axis=1)
@@ -172,6 +173,7 @@ def _time_step_bwd_kernel(
     da_log_ptr,
     tokens,
     raw_stride,
+    draw_stride,
     heads,
     low,
     high,
@@ -200,7 +202,7 @@ def _time_step_bwd_kernel(
             ddt = (tl.load(ddt_ptr + token * heads + head, mask=in_head, other=0.0) + dg * a).to(raw.dtype)
             ddt = tl.where((softplus >= low) & (softplus <= high), ddt.to(tl.float32), 0.0)
             draw = tl.where(summed > 20.0, ddt, ddt * tl.sigmoid(summed)).to(raw.dtype)
-            tl.store(draw_ptr + token * heads + head, draw, mask=in_head)
+            tl.store(draw_ptr + token * draw_stride + head, draw, mask=in_head)
             dbias += draw.to(tl.float32)
     tl.store(dbias_ptr + block * heads + head, dbias, mask=in_head)
     tl.store(da_log_ptr + block * heads + head, da * a, mask=in_head)
@@ -212,23 +214,32 @@ def _flat(tensor: torch.Tensor) -> torch.Tensor:
     return rows if rows.stride(1) == 1 else rows.contiguous()
 
 
-class _MambaScanNorm(torch.autograd.Function):
+class _MambaMixer(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, conv, raw_dt, dt_bias, A_log, D, gate, weight, shape, dt_limit, group_size, eps, cu_seqlens,
-        cu_seqlens_cpu, out_dtype, replay,
+        ctx, projected, conv_weight, conv_bias, dt_bias, A_log, D, weight, seq_idx, mask, shape, dt_limit,
+        group_size, eps, cu_seqlens, cu_seqlens_cpu, conv_fns, replay,
     ):  # fmt: skip
         heads, head_dim, groups, state = shape
-        batch, length = conv.shape[:2]
+        batch, length = projected.shape[:2]
         inner = heads * head_dim
-        rows, gate_rows, raw_rows = _flat(conv), _flat(gate), _flat(raw_dt)
-        tokens = rows.shape[0]
+        conv_dim = inner + 2 * groups * state
+        project_rows = _flat(projected)
+        tokens = project_rows.shape[0]
+        gate_rows = project_rows[:, :inner]
+        raw_rows = project_rows[:, inner + conv_dim :]
+        conv_in = projected[..., inner : inner + conv_dim].transpose(1, 2)
         if "y" in replay:
+            rows = replay.pop("conv")
             dt, q, k, v_scan, g_scan, layout = replay.pop("scan")
             context = (g_scan, layout)
             o, rstd, y = replay.pop("o"), replay.pop("rstd"), replay.pop("y")
         else:
-            dt = torch.empty(batch, length, heads, device=conv.device, dtype=torch.float32)
+            conv = conv_fns[0](conv_in, conv_weight, conv_bias, seq_idx, None, None, True).transpose(1, 2)
+            if mask is not None:
+                conv = (conv * mask[:, :, None]).to(conv.dtype)
+            rows = _flat(conv)
+            dt = torch.empty(batch, length, heads, device=projected.device, dtype=torch.float32)
             g = torch.empty_like(dt)
             _time_step_fwd_kernel[(tokens,)](
                 raw_rows, dt_bias, A_log, dt, g, raw_rows.stride(0), heads, float(dt_limit[0]), float(dt_limit[1]),
@@ -242,36 +253,46 @@ class _MambaScanNorm(torch.autograd.Function):
             q, k, v_scan, g_scan = flat(C), flat(B), flat(v), flat(g)
             o, _, context = grouped_scan_forward(q, k, v_scan, g_scan, 1.0, None, False, cu_seqlens, cu_seqlens_cpu)
             o = o.reshape(tokens, inner)
-            y = torch.empty(tokens, inner, device=conv.device, dtype=out_dtype)
-            rstd = torch.empty(tokens * (inner // group_size), device=conv.device, dtype=torch.float32)
+            y = torch.empty(tokens, inner, device=projected.device, dtype=projected.dtype)
+            rstd = torch.empty(tokens * (inner // group_size), device=projected.device, dtype=torch.float32)
             _skip_norm_fwd_kernel[(rstd.numel(),)](
                 o, rows, D, gate_rows, weight, y, rstd, rows.stride(0), gate_rows.stride(0), inner, group_size,
                 head_dim, eps, BLOCK=triton.next_power_of_2(group_size),
             )  # fmt: skip
-            replay.update(keep_o=o, keep_rstd=rstd, keep_y=y, keep_scan=(dt, q, k, v_scan, *context))
+            replay.update(keep_conv=rows, keep_o=o, keep_rstd=rstd, keep_y=y, keep_scan=(dt, q, k, v_scan, *context))
         ctx.save_for_backward(
-            rows, gate_rows, raw_rows, dt_bias, A_log, dt, D, weight, q, k, v_scan, context[0], o, rstd
-        )
+            projected, conv_weight, conv_bias, rows, dt_bias, A_log, dt, D, weight, q, k, v_scan, context[0], o, rstd,
+            seq_idx, mask,
+        )  # fmt: skip
         ctx.layout, ctx.shape, ctx.group_size, ctx.cu_seqlens = context[1], shape, group_size, cu_seqlens
-        ctx.conv_shape, ctx.gate_shape, ctx.raw_shape, ctx.dt_limit = conv.shape, gate.shape, raw_dt.shape, dt_limit
+        ctx.dt_limit, ctx.conv_bwd = dt_limit, conv_fns[1]
         return y.view(batch, length, inner)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        rows, gate_rows, raw_rows, dt_bias, A_log, dt, D, weight, q, k, v_scan, g_scan, o, rstd = ctx.saved_tensors
+        (
+            projected, conv_weight, conv_bias, rows, dt_bias, A_log, dt, D, weight, q, k, v_scan, g_scan, o, rstd,
+            seq_idx, mask,
+        ) = ctx.saved_tensors  # fmt: skip
         heads, head_dim, groups, state = ctx.shape
         group_size, inner, tokens = ctx.group_size, heads * head_dim, rows.shape[0]
-        dconv = torch.empty(tokens, rows.shape[1], device=rows.device, dtype=rows.dtype)
-        dgate = torch.empty(gate_rows.shape, device=rows.device, dtype=gate_rows.dtype)
+        conv_dim = inner + 2 * groups * state
+        project_rows = _flat(projected)
+        gate_rows, raw_rows = project_rows[:, :inner], project_rows[:, inner + conv_dim :]
+        # One buffer for in_proj's output gradient: the gate's, the conv input's and the time step's columns.
+        dprojected = torch.empty(projected.shape, device=projected.device, dtype=projected.dtype)
+        dproject_rows = dprojected.view(tokens, -1)
+        dconv = torch.empty(tokens, conv_dim, device=rows.device, dtype=rows.dtype)
         do = torch.empty_like(o)
         blocks = triton.cdiv(tokens, _ROWS_PER_PROGRAM)
         dweight = torch.empty(blocks, inner, device=rows.device, dtype=torch.float32)
         dd = torch.empty(blocks, heads, device=rows.device, dtype=torch.float32)
         _skip_norm_bwd_kernel[(blocks, inner // group_size)](
-            dy.reshape(tokens, inner).contiguous(), o, rows, D, gate_rows, weight, rstd, do, dconv, dgate, dweight, dd,
-            tokens, rows.stride(0), dconv.stride(0), gate_rows.stride(0), inner, group_size, head_dim, heads,
-            ROWS=_ROWS_PER_PROGRAM, HEADS_PER_GROUP=group_size // head_dim, HEAD_DIM=head_dim,
+            dy.reshape(tokens, inner).contiguous(), o, rows, D, gate_rows, weight, rstd, do, dconv, dproject_rows,
+            dweight, dd, tokens, rows.stride(0), dconv.stride(0), gate_rows.stride(0), dproject_rows.stride(0), inner,
+            group_size, head_dim, heads, ROWS=_ROWS_PER_PROGRAM, HEADS_PER_GROUP=group_size // head_dim,
+            HEAD_DIM=head_dim,
         )  # fmt: skip
         dq, dk, dv, dg, _ = grouped_scan_backward(
             q, k, v_scan, 1.0, None, ctx.cu_seqlens, (g_scan, ctx.layout), do.view(v_scan.shape), None
@@ -283,23 +304,30 @@ class _MambaScanNorm(torch.autograd.Function):
         )  # fmt: skip
         dconv[:, inner : inner + groups * state] = dk.reshape(tokens, groups * state)
         dconv[:, inner + groups * state :] = dq.reshape(tokens, groups * state)
-        draw = torch.empty(tokens, heads, device=rows.device, dtype=raw_rows.dtype)
+        if mask is not None:
+            dconv.mul_(mask.reshape(tokens, 1).to(dconv.dtype))
+        batch, length = projected.shape[:2]
+        _, dconv_weight, dconv_bias, _ = ctx.conv_bwd(
+            projected[..., inner : inner + conv_dim].transpose(1, 2), conv_weight, conv_bias,
+            dconv.view(batch, length, conv_dim).transpose(1, 2), seq_idx, None, None,
+            dprojected[..., inner : inner + conv_dim].transpose(1, 2), False, True,
+        )  # fmt: skip
         dbias = torch.empty(blocks, heads, device=rows.device, dtype=torch.float32)
         da_log = torch.empty(blocks, heads, device=rows.device, dtype=torch.float32)
         _time_step_bwd_kernel[(blocks,)](
-            raw_rows, dt_bias, A_log, dt, ddt, dg.reshape(dt.shape), draw, dbias, da_log, tokens, raw_rows.stride(0),
-            heads, float(ctx.dt_limit[0]), float(ctx.dt_limit[1]), ROWS=_ROWS_PER_PROGRAM,
-            HEADS=triton.next_power_of_2(heads),
+            raw_rows, dt_bias, A_log, dt, ddt, dg.reshape(dt.shape), dproject_rows[:, inner + conv_dim :], dbias,
+            da_log, tokens, raw_rows.stride(0), dproject_rows.stride(0), heads, float(ctx.dt_limit[0]),
+            float(ctx.dt_limit[1]), ROWS=_ROWS_PER_PROGRAM, HEADS=triton.next_power_of_2(heads),
         )  # fmt: skip
         return (
-            dconv.view(ctx.conv_shape),
-            draw.view(ctx.raw_shape),
+            dprojected,
+            dconv_weight,
+            dconv_bias,
             dbias.sum(0).to(dt_bias.dtype),
             da_log.sum(0).to(A_log.dtype),
             dd.sum(0).to(D.dtype),
-            dgate.view(ctx.gate_shape),
             dweight.sum(0).to(weight.dtype),
-            *([None] * 8),
+            *([None] * 10),
         )
 
 
@@ -333,44 +361,52 @@ def replayed_linear(x: torch.Tensor, linear: torch.nn.Linear, replay: dict) -> t
     return _ReplayedLinear.apply(x, linear.weight, linear.bias, replay)
 
 
-def mamba_scan_norm(
-    conv: torch.Tensor,
-    raw_dt: torch.Tensor,
+def mamba_mixer(
+    projected: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: torch.Tensor | None,
     dt_bias: torch.Tensor,
     A_log: torch.Tensor,
     D: torch.Tensor,
-    gate: torch.Tensor,
     weight: torch.Tensor,
     shape: tuple[int, int, int, int],
     dt_limit: tuple[float, float],
     group_size: int,
     eps: float,
-    out_dtype: torch.dtype,
+    seq_idx: torch.Tensor | None = None,
+    mask: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
     cu_seqlens_cpu: torch.Tensor | None = None,
     replay: dict | None = None,
 ) -> torch.Tensor:
-    """With ``replay`` holding ``o``, ``rstd``, ``y`` and ``scan`` from a checkpoint's first pass, the forward hands
-    ``y`` back and launches nothing; otherwise it leaves its own as ``keep_o``, ``keep_rstd``, ``keep_y`` and
-    ``keep_scan`` there.
-    The mixer's ``[batch, length, heads * head_dim]`` normed scan output in ``out_dtype``, for the conv output
-    ``[batch, length, heads * head_dim + 2 * groups * state]`` (x, B, C), the projection's raw time step ``[batch,
-    length, heads]`` with its bias and ``A_log`` (``dt = clamp(softplus(raw + bias), *dt_limit)``, log gate
-    ``-exp(A_log) * dt``), per-head ``D``, the ``[batch, length, heads * head_dim]`` norm gate and its weight; ``shape``
-    is ``(heads, head_dim, groups, state)``. Packed documents pass their bounds over the flattened rows."""
+    """Nemotron-H's mixer between its projections: from in_proj's ``[batch, length, inner + conv_dim + heads]``
+    output (gate, conv input, raw time step) to the ``[batch, length, inner]`` gated norm's output in the projection's
+    dtype, with ``shape`` ``(heads, head_dim, groups, state)``. The conv is the depthwise causal conv with SiLU (its
+    ``[conv_dim, width]`` weight), ``mask`` a ``[batch, length]`` padding mask applied to its output, ``seq_idx`` and
+    ``cu_seqlens`` the packed documents. ``dt = clamp(softplus(raw + dt_bias), *dt_limit)``, the log gate
+    ``-exp(A_log) * dt``. With ``replay`` holding ``conv``, ``o``, ``rstd``, ``y`` and ``scan`` from a checkpoint's
+    first pass, the forward hands ``y`` back and launches nothing; otherwise it leaves its own under ``keep_`` names
+    there. Needs the ``causal_conv1d`` package; raises without it."""
     heads, head_dim, groups, state = shape
     inner = heads * head_dim
-    if conv.shape[-1] != inner + 2 * groups * state or gate.shape[-1] != inner or inner % group_size:
+    if projected.shape[-1] != 2 * inner + 2 * groups * state + heads or inner % group_size:
         raise ValueError(
-            f"The fused scan takes a conv output of {inner + 2 * groups * state} features and a gate of {inner} split "
-            f"into norm groups of {group_size}; got {tuple(conv.shape)} and {tuple(gate.shape)}."
+            f"The fused mixer takes in_proj's {2 * inner + 2 * groups * state + heads} features, its gate split into "
+            f"norm groups of {group_size}; got {tuple(projected.shape)}."
         )
     if group_size % head_dim or group_size & (group_size - 1) or head_dim & (head_dim - 1):
         raise ValueError(
-            f"The fused scan's norm groups hold whole heads, both a power of two in size; got groups of {group_size} "
+            f"The fused mixer's norm groups hold whole heads, both a power of two in size; got groups of {group_size} "
             f"and heads of {head_dim}."
         )
-    return _MambaScanNorm.apply(
-        conv, raw_dt, dt_bias, A_log, D, gate, weight, shape, dt_limit, group_size, eps, cu_seqlens, cu_seqlens_cpu,
-        out_dtype, {} if replay is None else replay,
+    # Optional native extension, absent unless the image installs causal-conv1d.
+    from causal_conv1d.cpp_functions import (  # noqa: PLC0415
+        causal_conv1d_bwd_function,
+        causal_conv1d_fwd_function,
+    )
+
+    return _MambaMixer.apply(
+        projected, conv_weight, conv_bias, dt_bias, A_log, D, weight, seq_idx, mask, shape, dt_limit, group_size, eps,
+        cu_seqlens, cu_seqlens_cpu, (causal_conv1d_fwd_function, causal_conv1d_bwd_function),
+        {} if replay is None else replay,
     )  # fmt: skip

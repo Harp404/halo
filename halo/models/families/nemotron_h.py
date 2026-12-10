@@ -15,10 +15,11 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers.utils.import_utils import is_causal_conv1d_available
 
 from halo.kernels.grouped_gated_norm import grouped_gated_rms_norm
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
-from halo.kernels.mamba_scan_norm import mamba_scan_norm, replayed_linear
+from halo.kernels.mamba_scan_norm import mamba_mixer, replayed_linear
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
@@ -304,12 +305,15 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
 
 
 def _takes_fused_scan(mixer, hidden_states, cache) -> bool:
-    """A training row on CUDA, whose norm groups hold whole heads of a power-of-two size, as the fused kernels read
-    them; a cache's carried state takes upstream's forward and the scan patch."""
+    """A training row on CUDA with ``causal-conv1d`` and the SiLU conv, whose norm groups hold whole heads of a
+    power-of-two size, as the fused kernels read them; a cache's carried state takes upstream's forward and the scan
+    patch."""
     group_size, head_dim = mixer.norm.group_size, mixer.head_dim
     return (
         cache is None
         and hidden_states.is_cuda
+        and mixer.activation in ("silu", "swish")
+        and is_causal_conv1d_available()
         and group_size % head_dim == 0
         and not group_size & (group_size - 1)
         and not head_dim & (head_dim - 1)
@@ -332,10 +336,10 @@ def _replay_slot(mixer, hidden_states) -> tuple[dict | None, bool]:
         ledger.release(slot.get("bytes", 0))
         return (slot, True) if "projected" in slot else (None, False)
     tokens = hidden_states.numel() // hidden_states.shape[-1]
-    # Both projections' outputs, the scan's output and the norm's, v and the copied B and C at the activations'
+    # Both projections' outputs, the conv's, the scan's and the norm's, v and the copied B and C at the activations'
     # width; dt, the gate and its chunk sums in fp32.
     features = mixer.in_proj.out_features + 3 * mixer.intermediate_size + mixer.out_proj.out_features
-    features += 2 * mixer.n_groups * mixer.ssm_state_size
+    features += 2 * mixer.n_groups * mixer.ssm_state_size + mixer.conv_dim
     nbytes = tokens * (features * hidden_states.element_size() + 3 * mixer.num_heads * 4)
     if not ledger.admits(hidden_states.device, nbytes):
         return None, False
@@ -345,47 +349,36 @@ def _replay_slot(mixer, hidden_states) -> tuple[dict | None, bool]:
 
 
 def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.Tensor:
-    """Upstream's chunked forward with no cache, from the conv output to the gated norm in one fused op. Inside a
-    training checkpoint the first pass keeps both projections' outputs and the fused op's, and the recompute replays
-    them, so it runs neither GEMM's forward, the scan's nor the norm's again."""
-    dtype = hidden_states.dtype
+    """Upstream's chunked forward with no cache, between the two projections in one fused op. Inside a training
+    checkpoint the first pass keeps both projections' outputs and the fused op's, and the recompute replays them, so
+    it runs no forward of the GEMMs, the conv, the scan or the norm again."""
     hidden_states = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
     slot, replaying = _replay_slot(mixer, hidden_states)
     if replaying:
         projected = replayed_linear(hidden_states, mixer.in_proj, {"output": slot.pop("projected")})
     else:
         projected = mixer.in_proj(hidden_states)
-    gate, conv_input, dt = projected.split([mixer.intermediate_size, mixer.conv_dim, mixer.num_heads], dim=-1)
-    conv = nemotron_modeling.causal_conv1d_fn(
-        conv_input.transpose(1, 2),
-        mixer.conv1d.weight.squeeze(1),
-        mixer.conv1d.bias,
-        activation=mixer.activation,
-        **kwargs,
-    ).transpose(1, 2)
-    conv = nemotron_modeling.apply_mask_to_padding_states(conv, attention_mask)
     seq_idx = kwargs.get("seq_idx")
     with torch.autocast(hidden_states.device.type, enabled=False):
         layout = None if seq_idx is None else _row_layout(seq_idx)
         bounds = {}
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             bounds = {"cu_seqlens": layout.cu_seqlens, "cu_seqlens_cpu": layout.cu_seqlens_cpu}
-        replay = {}
-        if replaying:
-            replay = {key: slot.pop(key) for key in ("o", "rstd", "y", "scan")}
-        scan_output = mamba_scan_norm(
-            conv,
-            dt,
+        replay = {key: slot.pop(key) for key in ("conv", "o", "rstd", "y", "scan")} if replaying else {}
+        scan_output = mamba_mixer(
+            projected,
+            mixer.conv1d.weight.squeeze(1),
+            mixer.conv1d.bias,
             mixer.dt_bias,
             mixer.A_log,
             mixer.D,
-            gate,
             mixer.norm.weight,
             (mixer.num_heads, mixer.head_dim, mixer.n_groups, mixer.ssm_state_size),
             mixer.time_step_limit,
             mixer.norm.group_size,
             mixer.norm.variance_epsilon,
-            dtype,
+            seq_idx=None if seq_idx is None else seq_idx.contiguous(),
+            mask=attention_mask,
             replay=replay,
             **bounds,
         )
@@ -393,14 +386,8 @@ def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.
         return replayed_linear(scan_output, mixer.out_proj, {"output": slot.pop("out")})
     out = mixer.out_proj(scan_output)
     if slot is not None:
-        slot.update(
-            projected=projected,
-            o=replay["keep_o"],
-            rstd=replay["keep_rstd"],
-            y=replay["keep_y"],
-            scan=replay["keep_scan"],
-            out=out,
-        )
+        kept = ("conv", "o", "rstd", "y", "scan")
+        slot.update(projected=projected, out=out, **{key: replay[f"keep_{key}"] for key in kept})
     return out
 
 

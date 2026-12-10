@@ -97,24 +97,18 @@ def _spans(lengths: tuple[int, ...]) -> list[tuple[int, int]]:
     return list(zip(edges[:-1], edges[1:], strict=True))
 
 
-def _graph_names(output: torch.Tensor) -> set[str]:
-    seen, stack, names = set(), [output.grad_fn], set()
-    while stack:
-        node = stack.pop()
-        if node is None or node in seen:
-            continue
-        seen.add(node)
-        names.add(type(node).__name__)
-        stack.extend(next_node for next_node, _ in node.next_functions)
-    return names
-
-
 def test_the_conv_kernel_runs(device: torch.device) -> None:
-    """The stack's proof of what it measured: the graph holds the kernel's backward, not a cuDNN convolution."""
+    """The stack's proof of what it measured: a forward and backward launch causal-conv1d's kernels, inside the fused
+    mixer, and no cuDNN convolution."""
     block = _block(device)
-    names = _graph_names(block(_hidden(2048, device)))
-    assert any("CausalConv1d" in name for name in names), sorted(names)
-    assert not any(name.startswith("Convolution") for name in names), sorted(names)
+    hidden = _hidden(2048, device).requires_grad_(True)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+        block(hidden).float().pow(2).sum().backward()
+        torch.cuda.synchronize(device)
+    kernels = {event.key for event in profile.key_averages()}
+    assert any("causal_conv1d" in name and "fwd" in name for name in kernels), sorted(kernels)
+    assert any("causal_conv1d" in name and "bwd" in name for name in kernels), sorted(kernels)
+    assert not any("cudnn" in name.lower() or "convolution" in name.lower() for name in kernels), sorted(kernels)
 
 
 def test_a_document_equals_itself_alone(device: torch.device, lengths: tuple[int, ...]) -> None:
