@@ -332,8 +332,11 @@ def _replay_slot(mixer, hidden_states) -> tuple[dict | None, bool]:
         ledger.release(slot.get("bytes", 0))
         return (slot, True) if "projected" in slot else (None, False)
     tokens = hidden_states.numel() // hidden_states.shape[-1]
-    features = mixer.in_proj.out_features + 2 * mixer.intermediate_size + mixer.out_proj.out_features
-    nbytes = tokens * features * hidden_states.element_size()
+    # Both projections' outputs, the scan's output and the norm's, v and the copied B and C at the activations'
+    # width; dt, the gate and its chunk sums in fp32.
+    features = mixer.in_proj.out_features + 3 * mixer.intermediate_size + mixer.out_proj.out_features
+    features += 2 * mixer.n_groups * mixer.ssm_state_size
+    nbytes = tokens * (features * hidden_states.element_size() + 3 * mixer.num_heads * 4)
     if not ledger.admits(hidden_states.device, nbytes):
         return None, False
     ledger.keep(nbytes)
@@ -369,7 +372,7 @@ def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.
             bounds = {"cu_seqlens": layout.cu_seqlens, "cu_seqlens_cpu": layout.cu_seqlens_cpu}
         replay = {}
         if replaying:
-            replay = {"o": slot.pop("o"), "rstd": slot.pop("rstd"), "y": slot.pop("y")}
+            replay = {key: slot.pop(key) for key in ("o", "rstd", "y", "scan")}
         scan_output = mamba_scan_norm(
             conv,
             dt,
@@ -390,7 +393,14 @@ def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.
         return replayed_linear(scan_output, mixer.out_proj, {"output": slot.pop("out")})
     out = mixer.out_proj(scan_output)
     if slot is not None:
-        slot.update(projected=projected, o=replay["keep_o"], rstd=replay["keep_rstd"], y=replay["keep_y"], out=out)
+        slot.update(
+            projected=projected,
+            o=replay["keep_o"],
+            rstd=replay["keep_rstd"],
+            y=replay["keep_y"],
+            scan=replay["keep_scan"],
+            out=out,
+        )
     return out
 
 

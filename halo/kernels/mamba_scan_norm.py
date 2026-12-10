@@ -12,7 +12,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
-from halo.kernels.grouped_ssd_scan import grouped_scan_backward, grouped_scan_context, grouped_scan_forward
+from halo.kernels.grouped_ssd_scan import grouped_scan_backward, grouped_scan_forward
 from halo.kernels.mamba_ssd import scaled_value
 
 # Rows one backward program takes: its share of the norm weight's and D's gradients is one fp32 row of partial sums.
@@ -223,22 +223,23 @@ class _MambaScanNorm(torch.autograd.Function):
         inner = heads * head_dim
         rows, gate_rows, raw_rows = _flat(conv), _flat(gate), _flat(raw_dt)
         tokens = rows.shape[0]
-        dt = torch.empty(batch, length, heads, device=conv.device, dtype=torch.float32)
-        g = torch.empty_like(dt)
-        _time_step_fwd_kernel[(tokens,)](
-            raw_rows, dt_bias, A_log, dt, g, raw_rows.stride(0), heads, float(dt_limit[0]), float(dt_limit[1]),
-            HEADS=triton.next_power_of_2(heads),
-        )  # fmt: skip
-        x = rows[:, :inner].view(batch, length, heads, head_dim)
-        B = rows[:, inner : inner + groups * state].reshape(batch, length, groups, state).contiguous()
-        C = rows[:, inner + groups * state :].reshape(batch, length, groups, state).contiguous()
-        v = scaled_value(x, dt, B.dtype)
-        flat = (lambda tensor: tensor.flatten(0, 1)[None]) if cu_seqlens is not None else (lambda tensor: tensor)
-        q, k, v_scan, g_scan = flat(C), flat(B), flat(v), flat(g)
         if "y" in replay:
-            context = grouped_scan_context(g_scan, cu_seqlens, cu_seqlens_cpu)
+            dt, q, k, v_scan, g_scan, layout = replay.pop("scan")
+            context = (g_scan, layout)
             o, rstd, y = replay.pop("o"), replay.pop("rstd"), replay.pop("y")
         else:
+            dt = torch.empty(batch, length, heads, device=conv.device, dtype=torch.float32)
+            g = torch.empty_like(dt)
+            _time_step_fwd_kernel[(tokens,)](
+                raw_rows, dt_bias, A_log, dt, g, raw_rows.stride(0), heads, float(dt_limit[0]), float(dt_limit[1]),
+                HEADS=triton.next_power_of_2(heads),
+            )  # fmt: skip
+            x = rows[:, :inner].view(batch, length, heads, head_dim)
+            B = rows[:, inner : inner + groups * state].reshape(batch, length, groups, state).contiguous()
+            C = rows[:, inner + groups * state :].reshape(batch, length, groups, state).contiguous()
+            v = scaled_value(x, dt, B.dtype)
+            flat = (lambda tensor: tensor.flatten(0, 1)[None]) if cu_seqlens is not None else (lambda tensor: tensor)
+            q, k, v_scan, g_scan = flat(C), flat(B), flat(v), flat(g)
             o, _, context = grouped_scan_forward(q, k, v_scan, g_scan, 1.0, None, False, cu_seqlens, cu_seqlens_cpu)
             o = o.reshape(tokens, inner)
             y = torch.empty(tokens, inner, device=conv.device, dtype=out_dtype)
@@ -247,7 +248,7 @@ class _MambaScanNorm(torch.autograd.Function):
                 o, rows, D, gate_rows, weight, y, rstd, rows.stride(0), gate_rows.stride(0), inner, group_size,
                 head_dim, eps, BLOCK=triton.next_power_of_2(group_size),
             )  # fmt: skip
-            replay.update(keep_o=o, keep_rstd=rstd, keep_y=y)
+            replay.update(keep_o=o, keep_rstd=rstd, keep_y=y, keep_scan=(dt, q, k, v_scan, *context))
         ctx.save_for_backward(
             rows, gate_rows, raw_rows, dt_bias, A_log, dt, D, weight, q, k, v_scan, context[0], o, rstd
         )
@@ -349,8 +350,9 @@ def mamba_scan_norm(
     cu_seqlens_cpu: torch.Tensor | None = None,
     replay: dict | None = None,
 ) -> torch.Tensor:
-    """With ``replay`` holding ``o``, ``rstd`` and ``y`` from a checkpoint's first pass, the forward hands ``y`` back
-    and skips the scan and the norm; otherwise it leaves its own as ``keep_o``, ``keep_rstd`` and ``keep_y`` there.
+    """With ``replay`` holding ``o``, ``rstd``, ``y`` and ``scan`` from a checkpoint's first pass, the forward hands
+    ``y`` back and launches nothing; otherwise it leaves its own as ``keep_o``, ``keep_rstd``, ``keep_y`` and
+    ``keep_scan`` there.
     The mixer's ``[batch, length, heads * head_dim]`` normed scan output in ``out_dtype``, for the conv output
     ``[batch, length, heads * head_dim + 2 * groups * state]`` (x, B, C), the projection's raw time step ``[batch,
     length, heads]`` with its bias and ``A_log`` (``dt = clamp(softplus(raw + bias), *dt_limit)``, log gate
