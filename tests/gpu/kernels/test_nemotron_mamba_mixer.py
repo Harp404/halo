@@ -14,6 +14,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels.gated_delta_backward import register_torch_gated_backward
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.families import nemotron_h
@@ -426,6 +427,8 @@ def run(ctx):
     stock_scan = nemotron_modeling.mamba2_chunk_scan
     stock_fused = nemotron_modeling.mamba2_split_conv1d_scan_combined
     apply_nemotron_h_patches()
+    # As a model load does: fla's own scan, the grouped scan's reference, refuses Hopper's gated backward without it.
+    register_torch_gated_backward()
     device = ctx.device
     checks: dict[str, bool] = {}
     record_check(checks, "the_conv_kernel_runs", lambda: test_the_conv_kernel_runs(device))

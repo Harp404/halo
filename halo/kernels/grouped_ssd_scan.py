@@ -10,13 +10,13 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv, chunk_fwd_o
+from fla.ops.common.chunk_o import chunk_bwd_dv, chunk_fwd_o
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import unflatten_program_id
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.gated_delta_backward import uses_torch_gated_backward
+from halo.kernels.gated_delta_backward import chunk_bwd_dqkwg_torch, uses_torch_gated_backward
 
 # fla's chunk length for the scalar-gated scan.
 _CHUNK = 64
@@ -357,7 +357,9 @@ def grouped_scan_backward(q, k, v, scale, initial_state, cu_seqlens, context, do
     )  # fmt: skip
     bounds = {"state_v_first": True, "cu_seqlens": cu_seqlens, "chunk_size": _CHUNK, "chunk_indices": chunk_indices}
     if uses_torch_gated_backward():
-        dq, dk, _, dg = chunk_bwd_dqkwg(q, k, v, do, h, dh, g=g, scale=scale, **bounds)
+        # Where fla refuses its Triton kernel, which this one follows: Halo's torch form, called directly so the
+        # backward needs no fla backend registered by a model load.
+        dq, dk, _, dg = chunk_bwd_dqkwg_torch(q, k, v, do, h, dh, g=g, scale=scale, **bounds)
     else:
         dq, dk, dg = _grouped_dqkwg(q, k, v, do, h, dh, g, scale, cu_seqlens, layout[1], chunk_indices)
     dv = chunk_bwd_dv(q, k, do, dh, g=g, scale=scale, **bounds)
