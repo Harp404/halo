@@ -17,7 +17,6 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import unflatten_program_id
 from torch.autograd.function import once_differentiable
 
-
 # fla's chunk length for the scalar-gated scan.
 _CHUNK = 64
 _STATE_CONFIGS = [

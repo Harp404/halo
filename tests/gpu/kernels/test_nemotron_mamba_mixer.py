@@ -14,12 +14,12 @@ from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels import grouped_ssd_scan
 from halo.kernels.gated_delta_backward import (
     chunk_bwd_dqkwg_torch,
     register_torch_gated_backward,
     uses_torch_gated_backward,
 )
-from halo.kernels import grouped_ssd_scan
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.families import nemotron_h
@@ -315,7 +315,7 @@ def test_the_grouped_scan_equals_flas(device: torch.device, case: str) -> None:
     # Output, then the final state when carried, then the gradients of q, k, v and g. Where fla's reference takes
     # Halo's torch query/key gradient, q, k and g's gradients sum in another order than the grouped kernel's.
     first_gradient = 2 if case == "state" else 1
-    gradients_of = dict(zip(("q", "k", "v", "g"), range(first_gradient, first_gradient + 4)))
+    gradients_of = dict(zip(("q", "k", "v", "g"), range(first_gradient, first_gradient + 4), strict=True))
     torch_order = uses_torch_gated_backward()
     for index, (ours, theirs) in enumerate(zip(grouped, stock, strict=True)):
         if torch_order and index in (gradients_of["q"], gradients_of["k"], gradients_of["g"]):
