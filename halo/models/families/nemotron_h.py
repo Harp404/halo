@@ -35,7 +35,8 @@ _MAX_PADDED_AREA = 1.25
 # fla's operand dtype for C, B and x·dt; its kernels accumulate in fp32, and the gate and state stay fp32.
 FLA_SCAN_INPUT_DTYPE = torch.bfloat16
 # Device share up to which a checkpoint's first pass keeps a Mamba layer's projections, scan and norm outputs for its
-# recompute to replay; past it the recompute computes them again. EP's dropless routing needs the headroom.
+# recompute to replay, counted on the step's measured peak; past it the recompute computes them again. EP's dropless
+# routing needs the headroom.
 REPLAY_BUDGET_FRACTION = 0.75
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
@@ -90,6 +91,36 @@ def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
 
 # Every Mamba layer of a forward and its recompute read one host copy of the row's boundaries.
 _row_layout = TensorMemo(_resolve_row_layout)
+
+
+class _ReplayLedger:
+    """Per device, the replay bytes the first passes hold now and at most, and whether a recompute has run: the
+    allocator's peak only measures a training step once one has."""
+
+    def __init__(self):
+        self.held = 0
+        self.most_held = 0
+        self.recomputed = False
+
+    def admits(self, device: torch.device, nbytes: int) -> bool:
+        """Whether ``nbytes`` more stay within the budget on top of the step's peak without replay, which the
+        allocator's peak less the most this ledger ever held bounds."""
+        if not self.recomputed:
+            return False
+        budget = REPLAY_BUDGET_FRACTION * torch.cuda.get_device_properties(device).total_memory
+        peak_without_replay = torch.cuda.max_memory_allocated(device) - self.most_held
+        return peak_without_replay + self.held + nbytes <= budget
+
+    def keep(self, nbytes: int) -> None:
+        self.held += nbytes
+        self.most_held = max(self.most_held, self.held)
+
+    def release(self, nbytes: int) -> None:
+        self.held -= nbytes
+        self.recomputed = True
+
+
+_replay_ledgers: dict[torch.device, _ReplayLedger] = {}
 
 
 def _resolve_time_step(dt, dt_bias, dt_softplus, dt_limit) -> torch.Tensor:
@@ -287,22 +318,27 @@ def _takes_fused_scan(mixer, hidden_states, cache) -> bool:
 
 def _replay_slot(mixer, hidden_states) -> tuple[dict | None, bool]:
     """``(slot, replaying)``: inside a training checkpoint, the layer's replay slot when the recompute finds it filled,
-    or when the first pass can fill it within ``REPLAY_BUDGET_FRACTION`` of the device; ``None`` elsewhere. Plain
-    ``nn.Linear`` projections only, as a replay hands back the projection's output without its adapters' forward."""
+    or when the first pass can fill it within ``REPLAY_BUDGET_FRACTION`` of the device on top of the measured step
+    peak; ``None`` elsewhere, the first step included. Plain ``nn.Linear`` projections only, as a replay hands back the
+    projection's output without its adapters' forward."""
     scope = active_recompute_scope()
     if scope is None or not scope.grad_enabled:
         return None, False
     if type(mixer.in_proj) is not nn.Linear or type(mixer.out_proj) is not nn.Linear:
         return None, False
     slot = scope.slot(mixer, "fused_mixer")
+    ledger = _replay_ledgers.setdefault(hidden_states.device, _ReplayLedger())
     if scope.is_recompute:
+        ledger.release(slot.get("bytes", 0))
         return (slot, True) if "projected" in slot else (None, False)
     tokens = hidden_states.numel() // hidden_states.shape[-1]
     features = mixer.in_proj.out_features + 2 * mixer.intermediate_size + mixer.out_proj.out_features
-    device = hidden_states.device
-    budget = REPLAY_BUDGET_FRACTION * torch.cuda.get_device_properties(device).total_memory
-    fits = torch.cuda.memory_allocated(device) + tokens * features * hidden_states.element_size() <= budget
-    return (slot, False) if fits else (None, False)
+    nbytes = tokens * features * hidden_states.element_size()
+    if not ledger.admits(hidden_states.device, nbytes):
+        return None, False
+    ledger.keep(nbytes)
+    slot["bytes"] = nbytes
+    return slot, False
 
 
 def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.Tensor:

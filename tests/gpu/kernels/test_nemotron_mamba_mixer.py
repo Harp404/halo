@@ -342,13 +342,18 @@ def test_the_fused_mixer_equals_upstreams_forward(device: torch.device, lengths:
 
 def test_a_replayed_recompute_equals_a_full_one(device: torch.device) -> None:
     """Halo's recompute scope keeps the first pass's projections and scan for the recompute: bit-equal to recomputing,
-    but for the conv weight's run-to-run order."""
+    but for the conv weight's run-to-run order. The first scoped step keeps nothing, as no recompute has yet shown the
+    allocator a training step's peak."""
     block = _checkpointed(_block(device), True)
     hidden = _hidden(_ROW_TOKENS, device)
     plain = block._gradient_checkpointing_func
     full = _block_results(block, hidden)
     block._gradient_checkpointing_func = scoped_checkpoint_func(plain)
+    _block_results(block, hidden)
     replayed = _block_results(block, hidden)
+    ledger = nemotron_h._replay_ledgers[hidden.device]
+    assert ledger.most_held > 0, "the second scoped step kept nothing to replay"
+    assert ledger.held == 0, f"{ledger.held} bytes stayed held past the recompute"
     for name, ours in replayed.items():
         bar = _CONV_WEIGHT_RUN_TO_RUN if name.endswith("conv1d.weight") else 0.0
         assert fro_rel_err(ours.float(), full[name].float()) <= bar, name
