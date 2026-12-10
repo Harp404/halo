@@ -113,9 +113,9 @@ def test_a_delegating_applier_offers_upstreams_knobs_with_the_toolkit_loss_conve
     upstream = inspect.signature(applier.upstream).parameters
     assert set(parameters) == set(upstream)
     # Liger defaults to FLCE on / CE off; the toolkit's are the reverse, because CE keeps the logits every metric
-    # reads.
-    assert parameters["cross_entropy"].default is True
-    assert parameters["fused_linear_cross_entropy"].default is False
+    # reads, except on a family whose spec defaults to FLCE for its vocabulary.
+    assert parameters["cross_entropy"].default is not spec.flce_default
+    assert parameters["fused_linear_cross_entropy"].default is spec.flce_default
     for name in set(upstream) - {"cross_entropy", "fused_linear_cross_entropy", "model"}:
         assert parameters[name].default == upstream[name].default, f"{name} default drifted from upstream's"
 
