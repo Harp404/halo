@@ -1,6 +1,7 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan rewritten per group and per
-document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
-signature fails loud. The composite's head accessors, which change no forward, are set at import."""
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on fla's chunked kernels on CUDA
+and per group and per document in torch elsewhere, and the two values no serving engine reads the way upstream's
+trainer does. Idempotent; a moved upstream signature fails loud. The composite's head accessors, which change no
+forward, are set at import."""
 
 import functools
 import logging
@@ -13,6 +14,7 @@ import torch.nn.functional as F
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
+from fla.ops.simple_gla import chunk_simple_gla
 from torch import nn
 
 from halo.models.attention.tensor_memo import TensorMemo
@@ -27,6 +29,8 @@ logger = logging.getLogger(__name__)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
+# fla's operand dtype for C, B and x·dt; its kernels accumulate in fp32, and the gate and state stay fp32.
+FLA_SCAN_INPUT_DTYPE = torch.bfloat16
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
@@ -38,11 +42,13 @@ UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_targe
 
 
 class _RowLayout(NamedTuple):
-    """Every document in row-major order: each row's lengths, and the documents sharing a padded batch, longest
-    first."""
+    """Every document in row-major order: each row's lengths, the documents sharing a padded batch, longest first, and
+    their bounds in the flattened rows, on the rows' device and on the host."""
 
     lengths_per_row: tuple[tuple[int, ...], ...]
     batches: tuple[tuple[int, ...], ...]
+    cu_seqlens: torch.Tensor
+    cu_seqlens_cpu: torch.Tensor
 
 
 def _padded_batches(lengths: list[int]) -> tuple[tuple[int, ...], ...]:
@@ -65,14 +71,61 @@ def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
     per_row: list[list[int]] = [[] for _ in range(batch)]
     for document in row_documents(seq_idx, None, batch, length, seq_idx.device):
         per_row[document.row].append(document.stop - document.start)
+    lengths = [length for row_lengths in per_row for length in row_lengths]
+    cu_seqlens_cpu = F.pad(torch.tensor(lengths, dtype=torch.long).cumsum(0), (1, 0))
     return _RowLayout(
-        tuple(tuple(lengths) for lengths in per_row),
-        _padded_batches([length for lengths in per_row for length in lengths]),
+        tuple(tuple(row_lengths) for row_lengths in per_row),
+        _padded_batches(lengths),
+        cu_seqlens_cpu.to(seq_idx.device),
+        cu_seqlens_cpu,
     )
 
 
 # Every Mamba layer of a forward and its recompute read one host copy of the row's boundaries.
 _row_layout = TensorMemo(_resolve_row_layout)
+
+
+def _resolve_time_step(dt, dt_bias, dt_softplus, dt_limit) -> torch.Tensor:
+    dt = dt + dt_bias.to(dt.dtype)
+    if dt_softplus:
+        dt = F.softplus(dt)
+    return torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()
+
+
+def _fla_chunk_scan(
+    hidden_states, dt, A, B, C, D, dt_bias, initial_states, dt_softplus, dt_limit, layout, output_final_state
+):
+    """The scan as fla's scalar-gated linear attention: per head ``q = C``, ``k = B``, ``v = x·dt``, log gate ``A·dt``,
+    scale 1, then ``D·x``. Documents of a ``layout`` each start from a zero state. fla's state needs one key per value
+    head, so a group's B and C repeat over its heads. Returns the fp32 output and, if asked, the ``[batch, heads,
+    head_dim, state]`` state past the last token."""
+    batch, length, heads, head_dim = hidden_states.shape
+    heads_per_group = heads // B.shape[2]
+    dt = _resolve_time_step(dt, dt_bias, dt_softplus, dt_limit)
+    hidden_states = hidden_states.float()
+    q, k = (
+        tensor.repeat_interleave(heads_per_group, dim=2, output_size=heads).to(FLA_SCAN_INPUT_DTYPE)
+        for tensor in (C, B)
+    )
+    v = (hidden_states * dt[..., None]).to(FLA_SCAN_INPUT_DTYPE)
+    g = A.float() * dt
+    bounds = {}
+    if layout is not None:
+        q, k, v, g = (tensor.flatten(0, 1)[None] for tensor in (q, k, v, g))
+        bounds = {"cu_seqlens": layout.cu_seqlens, "cu_seqlens_cpu": layout.cu_seqlens_cpu}
+    output, final_state = chunk_simple_gla(
+        q,
+        k,
+        v,
+        g,
+        scale=1.0,
+        initial_state=None if initial_states is None else initial_states.float(),
+        output_final_state=output_final_state,
+        state_v_first=True,
+        **bounds,
+    )
+    output = output.float().view(batch, length, heads, head_dim) + D[..., None] * hidden_states
+    return output, final_state
 
 
 def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
@@ -83,10 +136,7 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
     groups, state_size = B.shape[2:]
     heads_per_group = heads // groups
 
-    dt = dt + dt_bias.to(dt.dtype)
-    if dt_softplus:
-        dt = F.softplus(dt)
-    dt = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()
+    dt = _resolve_time_step(dt, dt_bias, dt_softplus, dt_limit)
 
     hidden_states = hidden_states.float()
     pad_size = (chunk_size - length % chunk_size) % chunk_size
@@ -158,7 +208,9 @@ def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, **scan_argum
     outputs: list[torch.Tensor | None] = [None] * len(lengths)
     for batch in layout.batches:
         hidden_batch, dt_batch, b_batch, c_batch = (_padded_stack([part[i] for i in batch]) for part in pieces)
-        scanned, _ = _grouped_chunk_scan(hidden_batch, dt_batch, A, b_batch, c_batch, **scan_arguments)
+        scanned, _ = _grouped_chunk_scan(
+            hidden_batch, dt_batch, A, b_batch, c_batch, initial_states=None, **scan_arguments
+        )
         for index, row in zip(batch, scanned.unbind(0), strict=True):
             outputs[index] = row[: lengths[index]]
     return torch.cat(outputs).reshape(hidden_states.shape)
@@ -181,26 +233,36 @@ def _document_chunk_scan(
     seq_idx=None,
     **_kwargs,
 ):
-    """Autocast off, as it would run the state contractions of this fp32 body in bf16."""
-    scan_arguments = {
-        "chunk_size": chunk_size,
-        "D": D,
-        "dt_bias": dt_bias,
-        "dt_softplus": dt_softplus,
-        "dt_limit": dt_limit,
-    }
+    """fla's kernels on CUDA, whose chunking leaves ``chunk_size`` unread as the result does not depend on it; the torch
+    scan elsewhere. Autocast off, as it would run the state contractions of the fp32 torch body in bf16."""
+    scan_arguments = {"D": D, "dt_bias": dt_bias, "dt_softplus": dt_softplus, "dt_limit": dt_limit}
     with torch.autocast(hidden_states.device.type, enabled=False):
         layout = None if seq_idx is None else _row_layout(seq_idx)
-        if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
-            if initial_states is not None or return_final_states:
-                raise ValueError(
-                    "A row holding several documents has no one state to carry through a cache; seq_idx marks "
-                    "training rows, which take none."
-                )
-            return _scan_documents(layout, hidden_states, dt, A, B, C, initial_states=None, **scan_arguments)
-        output, final_state = _grouped_chunk_scan(
-            hidden_states, dt, A, B, C, initial_states=initial_states, **scan_arguments
-        )
+        if layout is not None and sum(map(len, layout.lengths_per_row)) == hidden_states.shape[0]:
+            layout = None
+        if layout is not None and (initial_states is not None or return_final_states):
+            raise ValueError(
+                "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                "training rows, which take none."
+            )
+        if hidden_states.is_cuda:
+            output, final_state = _fla_chunk_scan(
+                hidden_states,
+                dt,
+                A,
+                B,
+                C,
+                initial_states=initial_states,
+                layout=layout,
+                output_final_state=return_final_states,
+                **scan_arguments,
+            )
+        elif layout is not None:
+            return _scan_documents(layout, hidden_states, dt, A, B, C, chunk_size=chunk_size, **scan_arguments)
+        else:
+            output, final_state = _grouped_chunk_scan(
+                hidden_states, dt, A, B, C, chunk_size, initial_states=initial_states, **scan_arguments
+            )
     return (output, final_state) if return_final_states else output
 
 
@@ -331,6 +393,6 @@ def apply_nemotron_h_patches() -> None:
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan onto fla's kernels on CUDA and per group and document elsewhere, its "
+            "time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

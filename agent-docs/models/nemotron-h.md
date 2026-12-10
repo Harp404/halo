@@ -82,15 +82,16 @@ Every grad norm was finite. The folded save of a 20-step LoRA run equals a fold 
 
 `apply_nemotron_h_patches` (`halo/models/families/nemotron_h.py`) replaces upstream's module-level scan and leaves the mixer's forward in place:
 
-- **Per-group scan.** A group's heads share B and C, which upstream copies per head. The output matches upstream's to 1e-7. On one layer and one GPU at 8,192 tokens it takes 31.8 ms against 34.7 ms and 5.23 GiB of scan memory against 8.29 GiB, by arithmetic about 1.05× faster over a step. Autocast is off inside it, as it would run this fp32 body in bf16.
-- **Documents.** A row holding several documents scans each from a zero state, with its chunks counted from its first token. Documents share a padded batch while it costs at most 1.25× their tokens.
+- **fla scan on CUDA.** A Mamba-2 head is a scalar-gated linear attention: `chunk_simple_gla` (fla) runs it with `q = C`, `k = B`, `v = x·dt`, log gate `A·dt` and scale 1, and the patch adds `D·x`. Its operands are bf16 (`FLA_SCAN_INPUT_DTYPE`), with fp32 accumulation, gate and state; fla's state needs one key per value head, so a group's B and C repeat over its heads. Against upstream's fp32 body the output and every input gradient move by at most 4.3e-3 rel L2 (3.0e-3 on the output); fp32 operands would only take that to 2.2e-3. On one RTX PRO 6000 at Lightning's shape and 8,192 tokens, the scan's forward and backward take 6.47 ms against 20.78 ms for the per-group torch body, and a Mamba block's forward, reentrant recompute and backward 24.2 ms against 44.8 ms. Recompute peaks at 0.46 MB per token against 0.81. On Hopper under Triton [3.4.0, 3.7.1) fla's gated backward runs Halo's torch `chunk_bwd_dqkwg`, as on [Qwen3.5](qwen3_5.md#linear-attention-qwen3_5moegateddeltanet).
+- **Per-group torch scan elsewhere.** Off CUDA the scan runs upstream's body with the state contractions per group, as a group's heads share B and C, which upstream copies per head. The output matches upstream's to 1e-7. Autocast is off inside it, as it would run this fp32 body in bf16.
+- **Documents.** A row holding several documents scans each from a zero state: fla takes the documents' bounds as `cu_seqlens` over the flattened rows, and the torch body counts each document's chunks from its first token, sharing a padded batch while it costs at most 1.25× their tokens.
 - **No fused kernel.** The patch pins `mamba2_split_conv1d_scan_combined` off, so a later `mamba-ssm` install cannot read `in_proj` and `out_proj` past their adapters or refuse `seq_idx`.
 - **Time-step limit.** The mixer takes the config's `time_step_limit`: Super VL declares (0, inf), and Lightning declares none, so the class default (0, inf) applies. Both engines run their prefill at (0, inf) without reading the field. Upstream clamps at `time_step_min` 0.001 instead. In four of Super VL's Mamba layers on 8,192 tokens, 11–20% of the time steps sit below that floor, and the two clamps move a layer's output by 0.6–5.7% rel L2. Scoring the same weights on real text, one run per length, upstream's floor reads 0.05–0.09 nats higher on Super VL from 8k to 50k tokens and 0.11 higher on Lightning at 8k.
 - **Radio's `lambda1`.** It stays a buffer at 1.0: the release stores none and neither engine reads one, so a trained value would serve as 1.0.
 
 The conv runs `causal_conv1d`, which takes `seq_idx` on CUDA. Under reentrant checkpointing at `conv_dim` 10240 it ran without a fault, at +37% on a Mamba layer.
 
-**Throughput.** The scan is the bottleneck. At `ep8` on 8× B300, the tower's forward and backward alone, with no optimizer or FSDP2 reduce, stay flat with length:
+**Throughput.** With the fp32 torch scan, the scan is the bottleneck. At `ep8` on 8× B300, the tower's forward and backward alone, with no optimizer or FSDP2 reduce, stay flat with length:
 
 | Tokens per rank | Experts | tok/s per rank | Step |
 |---:|---|---:|---:|
@@ -101,7 +102,7 @@ The conv runs `causal_conv1d`, which takes `seq_idx` on CUDA. Under reentrant ch
 
 ![A forward and backward at EP8 and 8,192 tokens per rank, split by block kind: Super VL takes 2.54 s at 3,226 tok/s per rank, 64.8% Mamba and 32.6% MoE; Lightning takes 0.766 s at 10,694 tok/s per rank, 58.0% Mamba and 36.2% MoE; attention and the head take the rest](../assets/benchmarks/nemotron_block_time.png)
 
-At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and the head 1.0%. The scan runs in fp32, and a full-precision fp32 GEMM runs at about 69 TFLOP/s against about 1,400 TFLOP/s sustained in bf16 (measured on one B300, [GPU Training Theory, The arithmetic rate](../reference/gpu-training-theory.md#the-arithmetic-rate)). No native scan kernel ships. TF32 would take the step to 1.13× of upstream's body at 3e-4 output error per layer, and stays off. MFU costs a Mamba layer by its parameters (`6N`), with no term for the scan, so a low MFU here means the scan. A whole training step adds the optimizer and the reduce: [Memory](#memory) gives those rates.
+At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and the head 1.0%. That torch scan runs in fp32, and a full-precision fp32 GEMM runs at about 69 TFLOP/s against about 1,400 TFLOP/s sustained in bf16 (measured on one B300, [GPU Training Theory, The arithmetic rate](../reference/gpu-training-theory.md#the-arithmetic-rate)); the table and split predate the fla scan. MFU costs a Mamba layer by its parameters (`6N`), with no term for the scan, so a low MFU here means the scan. A whole training step adds the optimizer and the reduce: [Memory](#memory) gives those rates.
 
 ## EP layer
 

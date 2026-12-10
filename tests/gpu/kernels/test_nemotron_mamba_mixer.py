@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel, whose packed path and recompute only run
-here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals upstream's, and the recompute
-stays under its per-token memory bar."""
+"""Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel and fla's scan, whose packed path and
+recompute only run here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals
+upstream's, fla's scan equals it to bf16 operands, and the recompute stays under its per-token memory bar."""
 
 import functools
 import statistics
@@ -34,6 +34,8 @@ _IN_PROJ_SCALE = 50.0
 _ISOLATED = 2e-2
 _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
+# fla's bf16 operands against upstream's fp32 scan, output and every gradient; measured at most 4.3e-3.
+_FLA_SCAN = 1e-2
 _GC_GRAD_REL = 5e-3
 # Peak net of the block's gradients, reentrant recompute, with the per-group scan.
 _RECOMPUTE_MB_PER_TOKEN = 0.85
@@ -125,8 +127,18 @@ def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, sto
         nemotron_modeling.mamba2_split_conv1d_scan_combined = patched_fused
 
 
-def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> None:
-    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients."""
+def _grouped_body(
+    hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit, **_kwargs
+):
+    """The torch body a CUDA row no longer takes, as fla's kernels run it there."""
+    output, _ = nemotron_h._grouped_chunk_scan(
+        hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit
+    )
+    return output
+
+
+def _captured_scan_inputs(device: torch.device) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict]:
+    """The scan's inputs from one forward of the block: tensors, ``A`` and the remaining arguments."""
     block = _block(device)
     captured: dict[str, torch.Tensor] = {}
     scan = nemotron_modeling.mamba2_chunk_scan
@@ -143,17 +155,37 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
     finally:
         nemotron_modeling.mamba2_chunk_scan = scan
     A, kwargs = captured.pop("arguments")
-    results = []
-    for function in (stock_scan, nemotron_h._document_chunk_scan):
-        # At fp32, where a leaf's stored gradient keeps what the body computed.
-        inputs = {key: value.float().requires_grad_(True) for key, value in captured.items()}
-        output = function(**inputs, A=A, **kwargs)
-        output.float().pow(2).sum().backward()
-        results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
-    (upstream, upstream_grads), (ours, grads) = results
+    return captured, A, kwargs
+
+
+def _scan_and_grads(function, captured, A, kwargs) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    # At fp32, where a leaf's stored gradient keeps what the body computed.
+    inputs = {key: value.float().requires_grad_(True) for key, value in captured.items()}
+    output = function(**inputs, A=A, **kwargs)
+    output.float().pow(2).sum().backward()
+    return output.detach().float(), {key: value.grad for key, value in inputs.items()}
+
+
+def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> None:
+    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients."""
+    captured, A, kwargs = _captured_scan_inputs(device)
+    upstream, upstream_grads = _scan_and_grads(stock_scan, captured, A, kwargs)
+    ours, grads = _scan_and_grads(_grouped_body, captured, A, kwargs)
     assert max_abs_rel_err(ours, upstream) <= _FP32_SCAN
     for key, upstream_grad in upstream_grads.items():
         assert fro_rel_err(grads[key], upstream_grad) <= _FP32_SCAN, key
+
+
+def test_the_fla_scan_equals_upstreams(device: torch.device, stock_scan) -> None:
+    """The scan a CUDA row takes, against upstream's fp32 body: output and every gradient."""
+    captured, A, kwargs = _captured_scan_inputs(device)
+    upstream, upstream_grads = _scan_and_grads(stock_scan, captured, A, kwargs)
+    ours, grads = _scan_and_grads(nemotron_h._document_chunk_scan, captured, A, kwargs)
+    error = fro_rel_err(ours, upstream)
+    log(f"  fla scan against upstream's: output {error:.2e}")
+    assert error <= _FLA_SCAN, f"output moved by {error}"
+    for key, upstream_grad in upstream_grads.items():
+        assert fro_rel_err(grads[key], upstream_grad) <= _FLA_SCAN, key
 
 
 def _checkpointed(block, use_reentrant: bool | None):
@@ -239,6 +271,9 @@ def run(ctx):
     )
     record_check(
         checks, "the_grouped_body_equals_upstreams", lambda: test_the_grouped_body_equals_upstreams(device, stock_scan)
+    )
+    record_check(
+        checks, "the_fla_scan_equals_upstreams", lambda: test_the_fla_scan_equals_upstreams(device, stock_scan)
     )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):
