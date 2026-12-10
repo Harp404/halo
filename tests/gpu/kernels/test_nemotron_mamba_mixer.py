@@ -10,6 +10,7 @@ import time
 
 import torch
 from fla.ops.simple_gla import chunk_simple_gla
+from peft import LoraConfig, inject_adapter_in_model
 from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
@@ -321,20 +322,29 @@ def test_the_grouped_scan_equals_flas(device: torch.device, case: str) -> None:
 
 
 def _block_results(block, hidden, **kwargs) -> dict[str, torch.Tensor]:
-    """Output, input gradient and every parameter gradient of one forward and backward."""
+    """Output, input gradient and every trained parameter's gradient of one forward and backward."""
     block.zero_grad(set_to_none=True)
     hidden = hidden.detach().clone().requires_grad_(True)
     output = block(hidden, **kwargs)
     output.backward(torch.ones_like(output))
     results = {"output": output.detach(), "input": hidden.grad}
-    return results | {name: parameter.grad for name, parameter in block.named_parameters()}
+    return results | {name: parameter.grad for name, parameter in block.named_parameters() if parameter.requires_grad}
 
 
-def test_the_fused_mixer_equals_upstreams_forward(device: torch.device, lengths: tuple[int, ...] | None) -> None:
+def test_the_fused_mixer_equals_upstreams_forward(
+    device: torch.device, lengths: tuple[int, ...] | None, lora: bool
+) -> None:
+    """With LoRA on in_proj and out_proj, the LoRA row's targets, only the adapters train, and the projections run
+    their adapters' forward."""
     block = _block(device)
     with torch.no_grad():
         block.mixer.D.normal_()
         block.mixer.norm.weight.normal_(1.0, 0.2)
+    if lora:
+        adapters = LoraConfig(r=16, lora_alpha=32, target_modules=["in_proj", "out_proj"], init_lora_weights=False)
+        block = inject_adapter_in_model(adapters, block).to(device=device, dtype=torch.bfloat16)
+        for name, parameter in block.named_parameters():
+            parameter.requires_grad_("lora_" in name)
     hidden = _hidden(_ROW_TOKENS if lengths is None else sum(lengths), device)
     kwargs = {} if lengths is None else {"seq_idx": _seq_idx(lengths, device)}
     fused = _block_results(block, hidden, **kwargs)
@@ -506,11 +516,12 @@ def run(ctx):
             functools.partial(test_the_grouped_scan_equals_flas, device, case),
         )
     for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["skewed"])):
-        record_check(
-            checks,
-            f"the_fused_mixer_equals_upstreams_forward[{name}]",
-            functools.partial(test_the_fused_mixer_equals_upstreams_forward, device, lengths),
-        )
+        for lora in (False, True):
+            record_check(
+                checks,
+                f"the_fused_mixer_equals_upstreams_forward[{name}-lora={lora}]",
+                functools.partial(test_the_fused_mixer_equals_upstreams_forward, device, lengths, lora),
+            )
     record_check(
         checks, "a_replayed_recompute_equals_a_full_one", lambda: test_a_replayed_recompute_equals_a_full_one(device)
     )
