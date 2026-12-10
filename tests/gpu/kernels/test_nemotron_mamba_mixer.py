@@ -26,7 +26,6 @@ from halo.kernels.gated_delta_backward import (
 )
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
-from halo.kernels.relu_squared import relu_squared
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -480,7 +479,6 @@ def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -
     return statistics.median(times[1:])
 
 
-@gpu_test_main(exact_world_size=1, prefix="nemotron_mamba_mixer")
 def _compiled_triton_variants() -> int:
     """Compiled kernels and autotuned picks held by every Triton function of fla and Halo's kernels loaded so far."""
     count, seen = 0, set()
@@ -503,7 +501,7 @@ def test_the_load_warmup_leaves_no_kernel_to_compile(device: torch.device) -> No
     """Run first in its process: after ``warm_mamba_kernels``, a training forward and backward of a whole row and of
     packed documents compiles and tunes nothing, so no step of an EP run stalls its peers on a compile."""
     block = _block(device)
-    nemotron_h.warm_mamba_kernels(block)
+    nemotron_h.warm_nemotron_h_kernels(block)
     warmed = _compiled_triton_variants()
     assert warmed > 0, "premise: the warm-up compiled the fused mixer's kernels"
     for lengths in (None, _DOCUMENTS["skewed"]):
@@ -515,9 +513,11 @@ def test_the_load_warmup_leaves_no_kernel_to_compile(device: torch.device) -> No
 
 
 def test_the_relu_squared_kernel_equals_the_modelings(device: torch.device) -> None:
-    """The experts' relu2 kernel, bit for bit ``ReLUSquaredActivation`` forward and backward: zeros, negatives, NaN, a
-    partial last block and an empty input, in bf16 and fp32."""
-    stock = ReLUSquaredActivation()
+    """The patched relu2, bit for bit upstream's ``ReLUSquaredActivation`` forward and backward: zeros, negatives, NaN,
+    a partial last block and an empty input, in bf16 and fp32."""
+    patched = ReLUSquaredActivation()
+    assert type(patched).forward is not nemotron_h.UPSTREAM_RELU_SQUARED_FORWARD, "premise: the patch is applied"
+    stock = functools.partial(nemotron_h.UPSTREAM_RELU_SQUARED_FORWARD, patched)
     for dtype in (torch.bfloat16, torch.float32):
         for numel in (0, 4096 * 3 + 7, 1 << 20):
             x = torch.randn(numel, device=device, dtype=dtype) * 3
@@ -525,7 +525,7 @@ def test_the_relu_squared_kernel_equals_the_modelings(device: torch.device) -> N
                 x[:5] = torch.tensor([0.0, -0.0, float("nan"), -2.0, 1e-30], device=device, dtype=dtype)
             grad = torch.randn_like(x)
             results = []
-            for activation in (stock, relu_squared):
+            for activation in (stock, patched):
                 leaf = x.clone().requires_grad_(True)
                 out = activation(leaf)
                 out.backward(grad)
@@ -535,6 +535,7 @@ def test_the_relu_squared_kernel_equals_the_modelings(device: torch.device) -> N
                 assert torch.equal(ours.isnan(), theirs.isnan()), (dtype, numel)
 
 
+@gpu_test_main(exact_world_size=1, prefix="nemotron_mamba_mixer")
 def run(ctx):
     stock_scan = nemotron_modeling.mamba2_chunk_scan
     stock_fused = nemotron_modeling.mamba2_split_conv1d_scan_combined

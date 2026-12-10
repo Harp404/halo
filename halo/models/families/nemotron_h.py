@@ -15,12 +15,14 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers.activations import ReLUSquaredActivation
 from transformers.utils.import_utils import is_causal_conv1d_available
 
 from halo.kernels.grouped_gated_norm import grouped_gated_rms_norm
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_scan_norm import mamba_mixer, replayed_linear
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
+from halo.kernels.relu_squared import relu_squared
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -48,6 +50,7 @@ UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv
 UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
 UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 UPSTREAM_GATED_NORM_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
+UPSTREAM_RELU_SQUARED_FORWARD = ReLUSquaredActivation.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
@@ -397,9 +400,17 @@ def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.
     return out
 
 
-def warm_mamba_kernels(model: nn.Module) -> None:
+def warm_nemotron_h_kernels(model: nn.Module) -> None:
     """Compile and tune the fused mixer's kernels, forward and backward, for a whole row and for packed documents,
-    once per CUDA mixer layout of ``model``, on synthetic inputs, so no step compiles one. Rank-local, no collective."""
+    once per CUDA mixer layout of ``model``, and the relu2 kernel per CUDA dtype, on synthetic inputs, so no step
+    compiles one. Rank-local, no collective."""
+    weight = next((p for p in model.parameters() if p.is_floating_point()), None)
+    activates = weight is not None and weight.device.type == "cuda"
+    activates = activates and any(isinstance(module, ReLUSquaredActivation) for module in model.modules())
+    if activates:
+        # A width that is a multiple of 16, as every expert and shared-expert width the release ships.
+        x = torch.randn(WARM_TOKENS, 16, device=weight.device, dtype=weight.dtype, requires_grad=True)
+        relu_squared(x).sum().backward()
     layouts = {}
     for mixer in model.modules():
         if isinstance(mixer, nemotron_modeling.NemotronHMamba2Mixer):
@@ -438,8 +449,20 @@ def warm_mamba_kernels(model: nn.Module) -> None:
                 **bounds,
             )
             out.sum().backward()
-    if layouts:
+    if layouts or activates:
         torch.cuda.synchronize()
+
+
+def _patch_relu_squared() -> None:
+    """transformers' relu2, which Nemotron-H's experts and shared expert run, as one kernel each way on CUDA, bit for
+    bit the eager form (:mod:`halo.kernels.relu_squared`); in the input's dtype, which under autocast casts the value
+    the eager square returns in fp32 to the same number one op early."""
+
+    @functools.wraps(UPSTREAM_RELU_SQUARED_FORWARD)
+    def forward(self, input):
+        return relu_squared(input) if input.is_cuda else UPSTREAM_RELU_SQUARED_FORWARD(self, input)
+
+    patch_layer_forward(ReLUSquaredActivation, forward)
 
 
 def _patch_mamba_mixer() -> None:
@@ -574,15 +597,17 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
+    verify_upstream_parameters(ReLUSquaredActivation.forward, ("self", "input"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_gated_norm()
+    _patch_relu_squared()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
-    register_kernel_warmup(warm_mamba_kernels)
+    register_kernel_warmup(warm_nemotron_h_kernels)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan onto fla's kernels on CUDA and per group and document elsewhere, its "
