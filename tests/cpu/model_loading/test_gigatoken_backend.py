@@ -16,6 +16,7 @@ from halo.model_loading import tokenizer_backend as tb
 from halo.model_loading.tokenizer_backend import (
     TOKENIZER_BACKENDS,
     GigatokenTokenizerProxy,
+    find_bulk_encoder,
     install_processor_backend,
     resolve_tokenizer_backend,
 )
@@ -234,3 +235,21 @@ def test_a_backend_that_diverges_on_special_tokens_is_rejected(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_bulk_encodes_take_gigatoken_only_where_it_reproduces_the_tokenizer(monkeypatch):
+    """Under ``hf`` a bulk encode gives the tokenizer's own ids from gigatoken, and gives way to Hugging Face when the
+    probes diverge (special tokens split as text) or the knob is off."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    texts = ["Two plus two is four.", "naïve café — 東京 🙂 " * 40, "a special token as text: <|endoftext|>", "x"]
+
+    encode = find_bulk_encoder(tokenizer)
+    assert encode is not None
+    assert encode(texts) == tokenizer(texts, add_special_tokens=False)["input_ids"]
+
+    tokenizer.split_special_tokens = True
+    assert find_bulk_encoder(tokenizer) is None
+    tokenizer.split_special_tokens = False
+    monkeypatch.setenv("HALO_GIGATOKEN_HF_ENCODE", "0")
+    assert find_bulk_encoder(tokenizer) is None

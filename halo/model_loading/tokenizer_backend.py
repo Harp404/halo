@@ -1,10 +1,14 @@
 """Pluggable text→ids backend for dataset tokenization: ``hf`` (default), or ``gigatoken`` (optional extra), a proxy
-encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids."""
+encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids. Bulk raw-text
+encodes under ``hf`` take gigatoken's encoder too, where it reproduces the tokenizer on every probe."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
+
+from halo.env import env_flag
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
@@ -23,6 +27,7 @@ _PROBE_TEXTS = (
     "The quick brown fox jumps over the lazy dog. 12345",
     "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥",
     "def f(x):\n\treturn x * 2  # comment\n\n\n   trailing   spaces   ",
+    "東京の天気 中文分词 한국어 العربية Ελληνικά 3.14159 1234567890 don't I'm we'll  \r\n\u00a0nbsp",
 )
 # Cap the special-token join probe (a tokenizer can declare hundreds of specials).
 _MAX_SPECIAL_TOKEN_PROBES = 8
@@ -141,3 +146,23 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
         raise ValueError(f"tokenizer_backend={backend!r} requires a processor with a .tokenizer attribute.")
     processor.tokenizer = resolve_tokenizer_backend(tokenizer, backend)
     return processor
+
+
+def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]] | None:
+    """The ids ``tokenizer(texts, add_special_tokens=False)`` gives, from gigatoken's batch encoder, for a tokenizer it
+    reproduces on every probe; ``None`` without the package, under ``HALO_GIGATOKEN_HF_ENCODE=0``, or for a tokenizer
+    it cannot load or reproduce, whose ids then stay Hugging Face's."""
+    if gigatoken is None or not env_flag("HALO_GIGATOKEN_HF_ENCODE", True):
+        return None
+    try:
+        proxy = GigatokenTokenizerProxy(tokenizer)
+        _verify_backend_equivalence(tokenizer, proxy)
+    except Exception as exc:  # an unsupported tokenizer raises whatever its loader raises; its ids stay HF's
+        logger.info("Encoding with Hugging Face tokenizers: gigatoken does not reproduce %s (%s).", tokenizer.name_or_path, exc)
+        return None
+    compat = proxy._compat
+
+    def encode(texts: list[str]) -> list[list[int]]:
+        return compat(texts, add_special_tokens=False, return_attention_mask=False)["input_ids"]
+
+    return encode

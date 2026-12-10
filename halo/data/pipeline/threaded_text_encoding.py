@@ -1,5 +1,6 @@
-"""Raw-text tokenization in worker processes that each run the fast tokenizer's own Rust threads, the encode of one
-batch overlapping the Arrow write of the batch before it, each worker's rows kept in a cache file of its own."""
+"""Raw-text tokenization in worker processes that each run a Rust encoder on threads of their own (gigatoken's where it
+reproduces the tokenizer, else the fast tokenizer's), the encode of one batch overlapping the Arrow write of the batch
+before it, each worker's rows kept in a cache file of its own."""
 
 import concurrent.futures
 import contextlib
@@ -22,6 +23,7 @@ from transformers.tokenization_utils_tokenizers import TokenizersBackend
 from halo.data.pipeline.coordinated_map import coordinated_dataset_operation
 from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.text_rows import build_text_batch_processor
+from halo.model_loading.tokenizer_backend import find_bulk_encoder
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +65,12 @@ def supports_threaded_encoding(tokenizer: Any) -> bool:
 
 
 def _build_backend_encode(tokenizer: TokenizersBackend):
-    """The ids ``tokenizer(texts, add_special_tokens=False, truncation=False)`` returns, from the backend directly:
-    the backend state that call sets first, then the batch encode it makes."""
+    """The ids ``tokenizer(texts, add_special_tokens=False, truncation=False)`` returns: gigatoken's where it
+    reproduces the tokenizer (:func:`find_bulk_encoder`), else from the backend directly, with the backend state that
+    call sets first, then the batch encode it makes."""
+    bulk = find_bulk_encoder(tokenizer)
+    if bulk is not None:
+        return bulk
     tokenizer.set_truncation_and_padding(
         padding_strategy=PaddingStrategy.DO_NOT_PAD,
         truncation_strategy=TruncationStrategy.DO_NOT_TRUNCATE,
