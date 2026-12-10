@@ -8,8 +8,8 @@ import glob
 import logging
 import multiprocessing
 import os
-from dataclasses import dataclass
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
