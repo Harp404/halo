@@ -96,21 +96,24 @@ _row_layout = TensorMemo(_resolve_row_layout)
 
 class _ReplayLedger:
     """Per device, the replay bytes the first passes hold now and at most, and whether a recompute has run: the
-    allocator's peak only measures a training step once one has."""
+    allocator's peak only measures a training step once one has. The peak is read once per step, when the step's first
+    layer asks with nothing held, as reading it builds the allocator's whole statistics."""
 
     def __init__(self):
         self.held = 0
         self.most_held = 0
         self.recomputed = False
+        self.peak_without_replay = 0
 
     def admits(self, device: torch.device, nbytes: int) -> bool:
         """Whether ``nbytes`` more stay within the budget on top of the step's peak without replay, which the
         allocator's peak less the most this ledger ever held bounds."""
         if not self.recomputed:
             return False
+        if self.held == 0:
+            self.peak_without_replay = torch.cuda.max_memory_allocated(device) - self.most_held
         budget = REPLAY_BUDGET_FRACTION * torch.cuda.get_device_properties(device).total_memory
-        peak_without_replay = torch.cuda.max_memory_allocated(device) - self.most_held
-        return peak_without_replay + self.held + nbytes <= budget
+        return self.peak_without_replay + self.held + nbytes <= budget
 
     def keep(self, nbytes: int) -> None:
         self.held += nbytes

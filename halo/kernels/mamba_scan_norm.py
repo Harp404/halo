@@ -70,10 +70,10 @@ def _skip_norm_bwd_kernel(
     dx_stride,
     gate_stride,
     dgate_stride,
+    partial_stride,
     features,
     group_size,
     head_dim,
-    heads,
     ROWS: tl.constexpr,
     HEADS_PER_GROUP: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -108,36 +108,8 @@ def _skip_norm_bwd_kernel(
             tl.store(do_ptr + row * features + cols, dsummed.to(do_ptr.dtype.element_ty))
             tl.store(dx_ptr + row * dx_stride + cols, (dsummed * d).to(dx_ptr.dtype.element_ty))
             dd += tl.sum(tl.reshape(dsummed * x, (HEADS_PER_GROUP, HEAD_DIM)), axis=1)
-    tl.store(dweight_ptr + block * features + cols, dweight)
-    tl.store(dd_ptr + block * heads + group * HEADS_PER_GROUP + tl.arange(0, HEADS_PER_GROUP), dd)
-
-
-@triton.jit
-def _value_bwd_accumulate_kernel(
-    dv_ptr,
-    x_ptr,
-    dt_ptr,
-    dx_ptr,
-    ddt_ptr,
-    x_stride,
-    dx_stride,
-    heads,
-    head_dim,
-    HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-):
-    """Adds ``dv * dt`` to the skip's gradient already in ``dx`` and writes ``ddt = sum(dv * x)``."""
-    token = tl.program_id(0).to(tl.int64)
-    head = tl.arange(0, HEADS)
-    dim = tl.arange(0, HEAD_DIM)
-    cells = head[:, None] * head_dim + dim[None, :]
-    in_cell = (head[:, None] < heads) & (dim[None, :] < head_dim)
-    dv = tl.load(dv_ptr + token * heads * head_dim + cells, mask=in_cell, other=0.0).to(tl.float32)
-    x = tl.load(x_ptr + token * x_stride + cells, mask=in_cell, other=0.0).to(tl.float32)
-    dt = tl.load(dt_ptr + token * heads + head, mask=head < heads, other=0.0)
-    dx = tl.load(dx_ptr + token * dx_stride + cells, mask=in_cell, other=0.0).to(tl.float32) + dv * dt[:, None]
-    tl.store(dx_ptr + token * dx_stride + cells, dx.to(dx_ptr.dtype.element_ty), mask=in_cell)
-    tl.store(ddt_ptr + token * heads + head, tl.sum(dv * x, axis=1), mask=head < heads)
+    tl.store(dweight_ptr + block * partial_stride + cols, dweight)
+    tl.store(dd_ptr + block * partial_stride + group * HEADS_PER_GROUP + tl.arange(0, HEADS_PER_GROUP), dd)
 
 
 @triton.jit
@@ -161,30 +133,41 @@ def _time_step_fwd_kernel(
 
 
 @triton.jit
-def _time_step_bwd_kernel(
+def _value_and_time_step_bwd_kernel(
+    dv_ptr,
+    x_ptr,
+    dx_ptr,
     raw_ptr,
+    draw_ptr,
     bias_ptr,
     a_log_ptr,
     dt_ptr,
-    ddt_ptr,
     dg_ptr,
-    draw_ptr,
     dbias_ptr,
     da_log_ptr,
     tokens,
+    x_stride,
+    dx_stride,
     raw_stride,
     draw_stride,
+    partial_stride,
     heads,
+    head_dim,
     low,
     high,
     ROWS: tl.constexpr,
     HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
 ):
-    """The raw time step's gradient, rounded as autograd rounds it through upstream's bf16 ops, and one block of rows'
-    share of the bias's and ``A_log``'s."""
+    """For one block of rows: adds ``dv * dt`` to the skip's gradient already in ``dx``, takes ``ddt = sum(dv * x)``
+    with the gate's ``dg * A``, and writes the raw time step's gradient rounded as autograd rounds it through
+    upstream's bf16 ops, with the block's share of the bias's and ``A_log``'s."""
     block = tl.program_id(0).to(tl.int64)
     head = tl.arange(0, HEADS)
+    dim = tl.arange(0, HEAD_DIM)
     in_head = head < heads
+    cells = head[:, None] * head_dim + dim[None, :]
+    in_cell = in_head[:, None] & (dim[None, :] < head_dim)
     bias = tl.load(bias_ptr + head, mask=in_head, other=0.0).to(tl.float32)
     a = -tl.exp(tl.load(a_log_ptr + head, mask=in_head, other=0.0).to(tl.float32))
     dbias = tl.zeros((HEADS,), dtype=tl.float32)
@@ -192,20 +175,25 @@ def _time_step_bwd_kernel(
     for index in range(ROWS):
         token = block * ROWS + index
         if token < tokens:
+            dv = tl.load(dv_ptr + token * heads * head_dim + cells, mask=in_cell, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + token * x_stride + cells, mask=in_cell, other=0.0).to(tl.float32)
+            dt = tl.load(dt_ptr + token * heads + head, mask=in_head, other=0.0)
+            p_dx = dx_ptr + token * dx_stride + cells
+            dx = tl.load(p_dx, mask=in_cell, other=0.0).to(tl.float32) + dv * dt[:, None]
+            tl.store(p_dx, dx.to(dx_ptr.dtype.element_ty), mask=in_cell)
+            dg = tl.load(dg_ptr + token * heads + head, mask=in_head, other=0.0)
+            da += dg * dt
             raw = tl.load(raw_ptr + token * raw_stride + head, mask=in_head, other=0.0)
             summed = (raw.to(tl.float32) + bias).to(raw.dtype).to(tl.float32)
             softplus = tl.where(summed > 20.0, summed, libdevice.log1p(tl.exp(summed))).to(raw.dtype).to(tl.float32)
-            dt = tl.load(dt_ptr + token * heads + head, mask=in_head, other=0.0)
-            dg = tl.load(dg_ptr + token * heads + head, mask=in_head, other=0.0)
-            da += dg * dt
             # dt reaches fp32 through a cast of the bf16 clamp, so its gradient rounds to bf16 there.
-            ddt = (tl.load(ddt_ptr + token * heads + head, mask=in_head, other=0.0) + dg * a).to(raw.dtype)
-            ddt = tl.where((softplus >= low) & (softplus <= high), ddt.to(tl.float32), 0.0)
+            ddt = (tl.sum(dv * x, axis=1) + dg * a).to(raw.dtype).to(tl.float32)
+            ddt = tl.where((softplus >= low) & (softplus <= high), ddt, 0.0)
             draw = tl.where(summed > 20.0, ddt, ddt * tl.sigmoid(summed)).to(raw.dtype)
             tl.store(draw_ptr + token * draw_stride + head, draw, mask=in_head)
             dbias += draw.to(tl.float32)
-    tl.store(dbias_ptr + block * heads + head, dbias, mask=in_head)
-    tl.store(da_log_ptr + block * heads + head, da * a, mask=in_head)
+    tl.store(dbias_ptr + block * partial_stride + head, dbias, mask=in_head)
+    tl.store(da_log_ptr + block * partial_stride + head, da * a, mask=in_head)
 
 
 def _flat(tensor: torch.Tensor) -> torch.Tensor:
@@ -286,21 +274,23 @@ class _MambaMixer(torch.autograd.Function):
         dconv = torch.empty(tokens, conv_dim, device=rows.device, dtype=rows.dtype)
         do = torch.empty_like(o)
         blocks = triton.cdiv(tokens, _ROWS_PER_PROGRAM)
-        dweight = torch.empty(blocks, inner, device=rows.device, dtype=torch.float32)
-        dd = torch.empty(blocks, heads, device=rows.device, dtype=torch.float32)
+        # Each block of rows' share of the norm weight's, D's, dt_bias's and A_log's gradients, summed at once.
+        partials = torch.empty(blocks, inner + 3 * heads, device=rows.device, dtype=torch.float32)
+        dweight, dd, dbias, da_log = partials.split([inner, heads, heads, heads], dim=1)
         _skip_norm_bwd_kernel[(blocks, inner // group_size)](
             dy.reshape(tokens, inner).contiguous(), o, rows, D, gate_rows, weight, rstd, do, dconv, dproject_rows,
-            dweight, dd, tokens, rows.stride(0), dconv.stride(0), gate_rows.stride(0), dproject_rows.stride(0), inner,
-            group_size, head_dim, heads, ROWS=_ROWS_PER_PROGRAM, HEADS_PER_GROUP=group_size // head_dim,
-            HEAD_DIM=head_dim,
+            dweight, dd, tokens, rows.stride(0), dconv.stride(0), gate_rows.stride(0), dproject_rows.stride(0),
+            partials.stride(0), inner, group_size, head_dim, ROWS=_ROWS_PER_PROGRAM,
+            HEADS_PER_GROUP=group_size // head_dim, HEAD_DIM=head_dim,
         )  # fmt: skip
         dq, dk, dv, dg, _ = grouped_scan_backward(
             q, k, v_scan, 1.0, None, ctx.cu_seqlens, (g_scan, ctx.layout), do.view(v_scan.shape), None
         )
-        ddt = torch.empty(dt.shape, device=dt.device, dtype=torch.float32)
-        _value_bwd_accumulate_kernel[(tokens,)](
-            dv, rows, dt, dconv, ddt, rows.stride(0), dconv.stride(0), heads, head_dim,
-            HEADS=triton.next_power_of_2(heads), HEAD_DIM=triton.next_power_of_2(head_dim),
+        _value_and_time_step_bwd_kernel[(blocks,)](
+            dv, rows, dconv, raw_rows, dproject_rows[:, inner + conv_dim :], dt_bias, A_log, dt, dg.reshape(dt.shape),
+            dbias, da_log, tokens, rows.stride(0), dconv.stride(0), raw_rows.stride(0), dproject_rows.stride(0),
+            partials.stride(0), heads, head_dim, float(ctx.dt_limit[0]), float(ctx.dt_limit[1]),
+            ROWS=_ROWS_PER_PROGRAM, HEADS=triton.next_power_of_2(heads), HEAD_DIM=triton.next_power_of_2(head_dim),
         )  # fmt: skip
         dconv[:, inner : inner + groups * state] = dk.reshape(tokens, groups * state)
         dconv[:, inner + groups * state :] = dq.reshape(tokens, groups * state)
@@ -312,21 +302,15 @@ class _MambaMixer(torch.autograd.Function):
             dconv.view(batch, length, conv_dim).transpose(1, 2), seq_idx, None, None,
             dprojected[..., inner : inner + conv_dim].transpose(1, 2), False, True,
         )  # fmt: skip
-        dbias = torch.empty(blocks, heads, device=rows.device, dtype=torch.float32)
-        da_log = torch.empty(blocks, heads, device=rows.device, dtype=torch.float32)
-        _time_step_bwd_kernel[(blocks,)](
-            raw_rows, dt_bias, A_log, dt, ddt, dg.reshape(dt.shape), dproject_rows[:, inner + conv_dim :], dbias,
-            da_log, tokens, raw_rows.stride(0), dproject_rows.stride(0), heads, float(ctx.dt_limit[0]),
-            float(ctx.dt_limit[1]), ROWS=_ROWS_PER_PROGRAM, HEADS=triton.next_power_of_2(heads),
-        )  # fmt: skip
+        dweight, dd, dbias, da_log = partials.sum(0).split([inner, heads, heads, heads])
         return (
             dprojected,
             dconv_weight,
             dconv_bias,
-            dbias.sum(0).to(dt_bias.dtype),
-            da_log.sum(0).to(A_log.dtype),
-            dd.sum(0).to(D.dtype),
-            dweight.sum(0).to(weight.dtype),
+            dbias.to(dt_bias.dtype),
+            da_log.to(A_log.dtype),
+            dd.to(D.dtype),
+            dweight.to(weight.dtype),
             *([None] * 10),
         )
 
