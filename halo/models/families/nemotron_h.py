@@ -363,8 +363,6 @@ def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.
     conv = nemotron_modeling.apply_mask_to_padding_states(conv, attention_mask)
     seq_idx = kwargs.get("seq_idx")
     with torch.autocast(hidden_states.device.type, enabled=False):
-        dt = _resolve_time_step(dt, mixer.dt_bias, True, mixer.time_step_limit)
-        g = -torch.exp(mixer.A_log.float()) * dt
         layout = None if seq_idx is None else _row_layout(seq_idx)
         bounds = {}
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
@@ -375,11 +373,13 @@ def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.
         scan_output = mamba_scan_norm(
             conv,
             dt,
-            g,
+            mixer.dt_bias,
+            mixer.A_log,
             mixer.D,
             gate,
             mixer.norm.weight,
             (mixer.num_heads, mixer.head_dim, mixer.n_groups, mixer.ssm_state_size),
+            mixer.time_step_limit,
             mixer.norm.group_size,
             mixer.norm.variance_epsilon,
             dtype,
