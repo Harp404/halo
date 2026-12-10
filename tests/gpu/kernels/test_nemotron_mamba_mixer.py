@@ -6,13 +6,16 @@ SSD kernels equal their eager forms, and the recompute stays under its per-token
 
 import functools
 import statistics
+import sys
 import time
 
 import torch
+import triton
 from fla.ops.simple_gla import chunk_simple_gla
 from peft import LoraConfig, inject_adapter_in_model
 from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
+from transformers.activations import ReLUSquaredActivation
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
 from halo.kernels import grouped_ssd_scan
@@ -23,6 +26,7 @@ from halo.kernels.gated_delta_backward import (
 )
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
+from halo.kernels.relu_squared import relu_squared
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -477,6 +481,60 @@ def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -
 
 
 @gpu_test_main(exact_world_size=1, prefix="nemotron_mamba_mixer")
+def _compiled_triton_variants() -> int:
+    """Compiled kernels and autotuned picks held by every Triton function of fla and Halo's kernels loaded so far."""
+    count, seen = 0, set()
+    for name, module in list(sys.modules.items()):
+        if not name.startswith(("fla.", "halo.kernels.")):
+            continue
+        for function in vars(module).values():
+            wrappers = (triton.runtime.Heuristics, triton.runtime.Autotuner)
+            while isinstance(function, wrappers) and id(function) not in seen:
+                seen.add(id(function))
+                count += len(getattr(function, "cache", {}))
+                function = function.fn
+            if isinstance(function, triton.runtime.JITFunction) and id(function) not in seen:
+                seen.add(id(function))
+                count += sum(len(binder[0]) for binder in function.device_caches.values())
+    return count
+
+
+def test_the_load_warmup_leaves_no_kernel_to_compile(device: torch.device) -> None:
+    """Run first in its process: after ``warm_mamba_kernels``, a training forward and backward of a whole row and of
+    packed documents compiles and tunes nothing, so no step of an EP run stalls its peers on a compile."""
+    block = _block(device)
+    nemotron_h.warm_mamba_kernels(block)
+    warmed = _compiled_triton_variants()
+    assert warmed > 0, "premise: the warm-up compiled the fused mixer's kernels"
+    for lengths in (None, _DOCUMENTS["skewed"]):
+        kwargs = {} if lengths is None else {"seq_idx": _seq_idx(lengths, device)}
+        hidden = _hidden(_ROW_TOKENS, device).requires_grad_(True)
+        block(hidden, **kwargs).sum().backward()
+    torch.cuda.synchronize(device)
+    assert _compiled_triton_variants() == warmed
+
+
+def test_the_relu_squared_kernel_equals_the_modelings(device: torch.device) -> None:
+    """The experts' relu2 kernel, bit for bit ``ReLUSquaredActivation`` forward and backward: zeros, negatives, NaN, a
+    partial last block and an empty input, in bf16 and fp32."""
+    stock = ReLUSquaredActivation()
+    for dtype in (torch.bfloat16, torch.float32):
+        for numel in (0, 4096 * 3 + 7, 1 << 20):
+            x = torch.randn(numel, device=device, dtype=dtype) * 3
+            if numel:
+                x[:5] = torch.tensor([0.0, -0.0, float("nan"), -2.0, 1e-30], device=device, dtype=dtype)
+            grad = torch.randn_like(x)
+            results = []
+            for activation in (stock, relu_squared):
+                leaf = x.clone().requires_grad_(True)
+                out = activation(leaf)
+                out.backward(grad)
+                results.append((out.detach(), leaf.grad))
+            for ours, theirs in zip(results[1], results[0], strict=True):
+                assert torch.equal(ours.nan_to_num(7.0), theirs.nan_to_num(7.0)), (dtype, numel)
+                assert torch.equal(ours.isnan(), theirs.isnan()), (dtype, numel)
+
+
 def run(ctx):
     stock_scan = nemotron_modeling.mamba2_chunk_scan
     stock_fused = nemotron_modeling.mamba2_split_conv1d_scan_combined
@@ -485,6 +543,12 @@ def run(ctx):
     register_torch_gated_backward()
     device = ctx.device
     checks: dict[str, bool] = {}
+    # First: it counts the compiles a step adds, which every later check would already have made.
+    record_check(
+        checks,
+        "the_load_warmup_leaves_no_kernel_to_compile",
+        lambda: test_the_load_warmup_leaves_no_kernel_to_compile(device),
+    )
     record_check(checks, "the_conv_kernel_runs", lambda: test_the_conv_kernel_runs(device))
     for name, lengths in _DOCUMENTS.items():
         record_check(
@@ -530,6 +594,11 @@ def run(ctx):
     )
     record_check(
         checks, "the_ssd_kernels_equal_their_eager_forms", lambda: test_the_ssd_kernels_equal_their_eager_forms(device)
+    )
+    record_check(
+        checks,
+        "the_relu_squared_kernel_equals_the_modelings",
+        lambda: test_the_relu_squared_kernel_equals_the_modelings(device),
     )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):

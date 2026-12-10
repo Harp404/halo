@@ -7,8 +7,10 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.activations import ReLUSquaredActivation
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.relu_squared import relu_squared
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -43,8 +45,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.down_proj = nn.Parameter(down.transpose(1, 2).contiguous())
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back. On
+        CUDA relu2 runs as one kernel each way, bit for bit the modeling's."""
         with torch.amp.autocast("cuda", enabled=False):
+            if tokens.is_cuda and type(self.act_fn) is ReLUSquaredActivation:
+                return relu_squared(tokens)
             return self.act_fn(tokens)
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:

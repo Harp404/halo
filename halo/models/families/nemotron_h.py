@@ -23,6 +23,7 @@ from halo.kernels.mamba_scan_norm import mamba_mixer, replayed_linear
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -39,6 +40,8 @@ FLA_SCAN_INPUT_DTYPE = torch.bfloat16
 # recompute to replay, counted on the step's measured peak; past it the recompute computes them again. EP's dropless
 # routing needs the headroom.
 REPLAY_BUDGET_FRACTION = 0.75
+# Tokens of a warm-up row: the fused scan's autotuner keys on no length, so what it picks here serves every row.
+WARM_TOKENS = 4096
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
@@ -394,6 +397,51 @@ def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.
     return out
 
 
+def warm_mamba_kernels(model: nn.Module) -> None:
+    """Compile and tune the fused mixer's kernels, forward and backward, for a whole row and for packed documents,
+    once per CUDA mixer layout of ``model``, on synthetic inputs, so no step compiles one. Rank-local, no collective."""
+    layouts = {}
+    for mixer in model.modules():
+        if isinstance(mixer, nemotron_modeling.NemotronHMamba2Mixer):
+            device = mixer.in_proj.weight.device
+            if device.type == "cuda" and _takes_fused_scan(mixer, torch.empty(0, device=device), None):
+                shape = (mixer.num_heads, mixer.head_dim, mixer.n_groups, mixer.ssm_state_size)
+                layouts.setdefault((device, mixer.in_proj.weight.dtype, shape, mixer.conv1d.weight.shape[-1]), mixer)
+    for (device, dtype, shape, width), mixer in layouts.items():
+        heads, head_dim, groups, state = shape
+        inner, conv_dim = heads * head_dim, heads * head_dim + 2 * groups * state
+        documents = torch.arange(2, device=device, dtype=torch.int32).repeat_interleave(WARM_TOKENS // 2)[None]
+        for seq_idx in (None, documents):
+            bounds = {}
+            if seq_idx is not None:
+                layout = _row_layout(seq_idx)
+                bounds = {"cu_seqlens": layout.cu_seqlens, "cu_seqlens_cpu": layout.cu_seqlens_cpu}
+            tensors = [
+                torch.randn(1, WARM_TOKENS, inner + conv_dim + heads, device=device, dtype=dtype),
+                torch.randn(conv_dim, width, device=device, dtype=mixer.conv1d.weight.dtype),
+                None if mixer.conv1d.bias is None else torch.zeros(conv_dim, device=device, dtype=dtype),
+                torch.zeros(heads, device=device, dtype=mixer.dt_bias.dtype),
+                torch.zeros(heads, device=device, dtype=mixer.A_log.dtype),
+                torch.ones(heads, device=device, dtype=mixer.D.dtype),
+                torch.ones(inner, device=device, dtype=mixer.norm.weight.dtype),
+            ]
+            for tensor in tensors:
+                if tensor is not None:
+                    tensor.requires_grad_(True)
+            out = mamba_mixer(
+                *tensors,
+                shape,
+                mixer.time_step_limit,
+                mixer.norm.group_size,
+                mixer.norm.variance_epsilon,
+                seq_idx=seq_idx,
+                **bounds,
+            )
+            out.sum().backward()
+    if layouts:
+        torch.cuda.synchronize()
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -534,6 +582,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_gated_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    register_kernel_warmup(warm_mamba_kernels)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan onto fla's kernels on CUDA and per group and document elsewhere, its "
