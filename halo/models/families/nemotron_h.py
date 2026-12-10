@@ -431,7 +431,7 @@ def _patch_gated_norm() -> None:
             return original_forward(self, hidden_states, gate)
         return grouped_gated_rms_norm(hidden_states, gate, self.weight, self.group_size, self.variance_epsilon)
 
-    norm_cls.forward = forward
+    patch_layer_forward(norm_cls, forward)
 
 
 def _require_peft_mamba_target_check():

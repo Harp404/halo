@@ -158,7 +158,9 @@ def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], l
         proxy = GigatokenTokenizerProxy(tokenizer)
         _verify_backend_equivalence(tokenizer, proxy)
     except Exception as exc:  # an unsupported tokenizer raises whatever its loader raises; its ids stay HF's
-        logger.info("Encoding with Hugging Face tokenizers: gigatoken does not reproduce %s (%s).", tokenizer.name_or_path, exc)
+        logger.info(
+            "Encoding with Hugging Face tokenizers: gigatoken does not reproduce %s (%s).", tokenizer.name_or_path, exc
+        )
         return None
     compat = proxy._compat
 

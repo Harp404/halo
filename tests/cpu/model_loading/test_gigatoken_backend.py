@@ -233,10 +233,6 @@ def test_a_backend_that_diverges_on_special_tokens_is_rejected(monkeypatch):
         tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def test_bulk_encodes_take_gigatoken_only_where_it_reproduces_the_tokenizer(monkeypatch):
     """Under ``hf`` a bulk encode gives the tokenizer's own ids from gigatoken, and gives way to Hugging Face when the
     probes diverge (special tokens split as text) or the knob is off."""
@@ -253,3 +249,7 @@ def test_bulk_encodes_take_gigatoken_only_where_it_reproduces_the_tokenizer(monk
     tokenizer.split_special_tokens = False
     monkeypatch.setenv("HALO_GIGATOKEN_HF_ENCODE", "0")
     assert find_bulk_encoder(tokenizer) is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

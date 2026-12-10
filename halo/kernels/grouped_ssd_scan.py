@@ -1,10 +1,8 @@
 """Mamba-2's SSD scan with grouped keys: fla's scalar-gated chunked linear attention, whose value heads each read their
-group's shared query and key rather than a per-head copy. fla's output kernels take ``HV`` value heads over ``H`` key
-heads already; its two state kernels do not, and its query and key gradient writes one copy per value head, so those
-three are here, adapted from fla's ``chunk_fwd_kernel_h``, ``chunk_bwd_kernel_dh`` and ``chunk_bwd_kernel_dqkwg``
-(MIT, Songlin Yang, Yu Zhang, Zhiyuan Li), scalar gate only. States are stored ``[value, key]`` per head, as fla's
-``state_v_first``. Unlike fla's query/key gradient, which fla refuses on Hopper under Triton [3.4.0, 3.7.1) for a
-codegen fault (fla #640), this one runs there too: every launch configuration equals Halo's torch form on SM90."""
+group's shared query and key rather than a per-head copy. fla's two state kernels and its query/key gradient, which
+write per value head, are here adapted from ``chunk_fwd_kernel_h``, ``chunk_bwd_kernel_dh`` and
+``chunk_bwd_kernel_dqkwg`` (fla, MIT, Songlin Yang, Yu Zhang, Zhiyuan Li), scalar gate only, states stored
+``[value, key]`` per head as fla's ``state_v_first``; the query/key gradient runs on Hopper too (fla #640)."""
 
 from __future__ import annotations
 
