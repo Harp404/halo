@@ -16,7 +16,10 @@ from halo.kernels.grouped_ssd_scan import grouped_scan_backward, grouped_scan_fo
 from halo.kernels.mamba_ssd import scaled_value
 
 # Rows one backward program takes: its share of the norm weight's and D's gradients is one fp32 row of partial sums.
-_ROWS_PER_PROGRAM = 64
+_ROWS_PER_PROGRAM = 32
+# Heads one value/time-step backward program takes. On an H200 at Lightning's 8,192 tokens, 16 heads of 32 rows ran the
+# kernel in 77 us against 161 us for all 64 heads of 64 rows, the fastest of 4 to 64 heads and 16 to 64 rows.
+_HEADS_PER_PROGRAM = 16
 
 
 @triton.jit
@@ -159,11 +162,11 @@ def _value_and_time_step_bwd_kernel(
     HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
-    """For one block of rows: adds ``dv * dt`` to the skip's gradient already in ``dx``, takes ``ddt = sum(dv * x)``
-    with the gate's ``dg * A``, and writes the raw time step's gradient rounded as autograd rounds it through
-    upstream's bf16 ops, with the block's share of the bias's and ``A_log``'s."""
+    """For one block of rows and ``HEADS`` of its heads: adds ``dv * dt`` to the skip's gradient already in ``dx``,
+    takes ``ddt = sum(dv * x)`` with the gate's ``dg * A``, and writes the raw time step's gradient rounded as autograd
+    rounds it through upstream's bf16 ops, with the block's share of the bias's and ``A_log``'s."""
     block = tl.program_id(0).to(tl.int64)
-    head = tl.arange(0, HEADS)
+    head = tl.program_id(1) * HEADS + tl.arange(0, HEADS)
     dim = tl.arange(0, HEAD_DIM)
     in_head = head < heads
     cells = head[:, None] * head_dim + dim[None, :]
@@ -286,11 +289,11 @@ class _MambaMixer(torch.autograd.Function):
         dq, dk, dv, dg, _ = grouped_scan_backward(
             q, k, v_scan, 1.0, None, ctx.cu_seqlens, (g_scan, ctx.layout), do.view(v_scan.shape), None
         )
-        _value_and_time_step_bwd_kernel[(blocks,)](
+        _value_and_time_step_bwd_kernel[(blocks, triton.cdiv(heads, _HEADS_PER_PROGRAM))](
             dv, rows, dconv, raw_rows, dproject_rows[:, inner + conv_dim :], dt_bias, A_log, dt, dg.reshape(dt.shape),
             dbias, da_log, tokens, rows.stride(0), dconv.stride(0), raw_rows.stride(0), dproject_rows.stride(0),
             partials.stride(0), heads, head_dim, float(ctx.dt_limit[0]), float(ctx.dt_limit[1]),
-            ROWS=_ROWS_PER_PROGRAM, HEADS=triton.next_power_of_2(heads), HEAD_DIM=triton.next_power_of_2(head_dim),
+            ROWS=_ROWS_PER_PROGRAM, HEADS=_HEADS_PER_PROGRAM, HEAD_DIM=triton.next_power_of_2(head_dim),
         )  # fmt: skip
         dconv[:, inner : inner + groups * state] = dk.reshape(tokens, groups * state)
         dconv[:, inner + groups * state :] = dq.reshape(tokens, groups * state)
