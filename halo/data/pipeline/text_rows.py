@@ -152,6 +152,17 @@ def build_chat_row_processor(
     return process_row
 
 
+def resolve_text_row_bounds(
+    tokenizer: PreTrainedTokenizer, max_length: int, append_eos: bool, truncate: bool
+) -> tuple[int | None, int | None]:
+    """``(eos_id, cap)`` of a raw-text row: the EOS appended to every document, if any, and the tokens a document
+    keeps before it, the last slot reserved for that EOS, or ``None`` when packing leaves the overflow to the
+    strategy."""
+    eos_id = tokenizer.eos_token_id if append_eos else None
+    cap = (max_length - 1 if eos_id is not None else max_length) if truncate else None
+    return eos_id, cap
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -164,10 +175,7 @@ def build_text_batch_processor(
     typed rejection row for empty text. One tokenizer call encodes the batch's documents, which skips the per-call
     overhead a row map pays; ``encode`` replaces that call with one returning the same ids. ``truncate=False`` when
     packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
-    eos_id = tokenizer.eos_token_id
-    add_eos = append_eos and eos_id is not None
-    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-    cap = (max_length - 1 if add_eos else max_length) if truncate else None
+    eos_id, cap = resolve_text_row_bounds(tokenizer, max_length, append_eos, truncate)
 
     def process_batch(batch: dict[str, list]) -> dict[str, list]:
         texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
@@ -185,7 +193,7 @@ def build_text_batch_processor(
         for i, ids in zip(kept, encoded, strict=True):
             if cap is not None and len(ids) > cap:
                 ids = ids[:cap]
-            if add_eos:
+            if eos_id is not None:
                 ids.append(eos_id)
             input_ids[i] = ids
             attention_mask[i] = [1] * len(ids)

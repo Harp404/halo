@@ -37,7 +37,13 @@ def _map_rows(dataset, tokenizer, truncate):
 
 @pytest.mark.parametrize("truncate", [False, True])
 @pytest.mark.parametrize("split_special_tokens", [False, True])
-def test_worker_threads_write_the_batched_maps_rows(truncate, split_special_tokens, monkeypatch, tmp_path):
+@pytest.mark.parametrize("gigatoken", [False, True])
+def test_worker_threads_write_the_batched_maps_rows(truncate, split_special_tokens, gigatoken, monkeypatch, tmp_path):
+    """Under gigatoken, in-process batches smaller than the data, so rows are assembled across several calls."""
+    if gigatoken:
+        pytest.importorskip("gigatoken")
+        monkeypatch.setattr(threaded_text_encoding, "BULK_BATCH_ROWS", 1000)
+    monkeypatch.setenv("HALO_GIGATOKEN_HF_ENCODE", str(int(gigatoken)))
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     tokenizer.split_special_tokens = split_special_tokens
@@ -72,6 +78,7 @@ def test_a_failing_worker_fails_the_operation(monkeypatch):
         return encode
 
     monkeypatch.setattr(threaded_text_encoding, "_build_backend_encode", broken_encode)
+    monkeypatch.setenv("HALO_GIGATOKEN_HF_ENCODE", "0")
     dataset = Dataset.from_dict({"text": ["some words"] * 50})
 
     with pytest.raises(Exception, match="encode broke in the worker"):

@@ -1,6 +1,6 @@
-"""Raw-text tokenization in worker processes that each run a Rust encoder on threads of their own (gigatoken's where it
-reproduces the tokenizer, else the fast tokenizer's), the encode of one batch overlapping the Arrow write of the batch
-before it, each worker's rows kept in a cache file of its own."""
+"""Raw-text tokenization on Rust threads, the encode of one batch overlapping the Arrow write of the batch before it:
+gigatoken's encoder in this process where it reproduces the tokenizer, its rows assembled in Arrow, else the fast
+tokenizer's in worker processes of a few threads each, each worker's rows kept in a cache file of its own."""
 
 import concurrent.futures
 import contextlib
@@ -23,8 +23,8 @@ from transformers.tokenization_utils_tokenizers import TokenizersBackend
 
 from halo.data.pipeline.coordinated_map import coordinated_dataset_operation
 from halo.data.pipeline.map_cache_key import map_cache_file_name
-from halo.data.pipeline.text_rows import build_text_batch_processor
-from halo.model_loading.tokenizer_backend import find_bulk_encoder
+from halo.data.pipeline.text_rows import build_text_batch_processor, resolve_text_row_bounds
+from halo.model_loading.tokenizer_backend import FlatEncode, find_bulk_encoder
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 THREADS_PER_WORKER = 2
 # Documents per encode call and per written batch, the size ``datasets`` maps a batch at.
 BATCH_ROWS = 1000
+# Documents per call of gigatoken's encoder, which spreads one call over every thread of this process.
+BULK_BATCH_ROWS = 16_000
 # The columns and widths the batched map writes for these rows.
 TEXT_ROW_FEATURES = Features({"input_ids": List(Value("int32")), "attention_mask": List(Value("int8"))})
 
@@ -46,8 +48,8 @@ class _EncodeJob:
     append_eos: bool
     truncate: bool
     bounds: tuple[int, ...]
-    # gigatoken's encoder, built and checked once before the fork (find_bulk_encoder), else None.
-    encode: Callable[[list[str]], list[list[int]]] | None
+    # gigatoken's encoder, built and checked by find_bulk_encoder, else None.
+    encode: FlatEncode | None
 
 
 # The job a worker reads after the fork, so neither the tokenizer nor the dataset is pickled to it.
@@ -107,27 +109,35 @@ def _start_worker(threads: int) -> None:
     os.environ["RAYON_NUM_THREADS"] = str(threads)
 
 
-def _encode_part(part: int, path: str) -> int:
-    """Rows ``bounds[part]:bounds[part + 1]`` of the forked job, written to ``path``; returns how many."""
-    job = _forked_job
-    process = build_text_batch_processor(
-        job.tokenizer,
-        job.max_length,
-        text_field=job.text_field,
-        append_eos=job.append_eos,
-        truncate=job.truncate,
-        encode=job.encode or _build_backend_encode(job.tokenizer),
-    )
-    texts = job.dataset.data.column(job.text_field)
-    start, stop = job.bounds[part], job.bounds[part + 1]
+def _bulk_rows(job: _EncodeJob, texts: pa.Array) -> pa.Table:
+    """The rows :func:`build_text_batch_processor` maps ``texts`` to, assembled from gigatoken's flat ids in numpy:
+    each kept document's ids cut to the cap, then its EOS; a null or empty text the rejection row ``[0]`` / ``[0]``."""
+    eos_id, cap = resolve_text_row_bounds(job.tokenizer, job.max_length, job.append_eos, job.truncate)
+    if pa.types.is_null(texts.type):
+        texts = texts.cast(pa.string())
+    kept = pc.fill_null(pc.greater(pc.binary_length(texts), 0), False).to_numpy(zero_copy_only=False)
+    offsets, values = job.encode(pc.fill_null(texts, ""))
+    taken = np.diff(offsets)
+    if cap is not None:
+        taken = np.minimum(taken, cap)
+    taken = np.where(kept, taken, 0)
+    lengths = np.where(kept, taken + (eos_id is not None), 1)
+    row_offsets = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
+    row = np.repeat(np.arange(len(lengths)), lengths)
+    position = np.arange(row_offsets[-1]) - row_offsets[row]
+    from_ids = position < taken[row]
+    source = np.minimum(offsets[row] + position, max(len(values) - 1, 0))
+    filler = np.where(kept, eos_id if eos_id is not None else 0, 0)[row]
+    ids = np.where(from_ids, values[source] if len(values) else 0, filler).astype(np.int32)
+    columns = {
+        "input_ids": pa.ListArray.from_arrays(row_offsets, ids),
+        "attention_mask": pa.ListArray.from_arrays(row_offsets, kept[row].astype(np.int8)),
+    }
+    return pa.Table.from_pydict(columns, schema=TEXT_ROW_FEATURES.arrow_schema)
 
-    schema = TEXT_ROW_FEATURES.arrow_schema
 
-    def encode_batch(begin: int) -> pa.Table:
-        rows = process({job.text_field: texts.slice(begin, min(BATCH_ROWS, stop - begin)).to_pylist()})
-        return pa.Table.from_pydict(rows, schema=schema)
-
-    begins = list(range(start, stop, BATCH_ROWS))
+def _write_part(path: str, begins: list[int], encode_batch: Callable[[int], pa.Table]) -> int:
+    """The batches ``encode_batch`` makes at ``begins``, written to ``path``; returns the rows written."""
     with ArrowWriter(features=TEXT_ROW_FEATURES, path=path) as writer:
         with concurrent.futures.ThreadPoolExecutor(1) as encoder:
             # The encode releases the GIL, so the next batch encodes while this one is written.
@@ -140,6 +150,39 @@ def _encode_part(part: int, path: str) -> int:
                 writer.write_table(pending.result())
         num_rows, _ = writer.finalize()
     return num_rows
+
+
+def _encode_part(part: int, path: str) -> int:
+    """Rows ``bounds[part]:bounds[part + 1]`` of the forked job, written to ``path``; returns how many."""
+    job = _forked_job
+    process = build_text_batch_processor(
+        job.tokenizer,
+        job.max_length,
+        text_field=job.text_field,
+        append_eos=job.append_eos,
+        truncate=job.truncate,
+        encode=_build_backend_encode(job.tokenizer),
+    )
+    texts = job.dataset.data.column(job.text_field)
+    start, stop = job.bounds[part], job.bounds[part + 1]
+    schema = TEXT_ROW_FEATURES.arrow_schema
+
+    def encode_batch(begin: int) -> pa.Table:
+        rows = process({job.text_field: texts.slice(begin, min(BATCH_ROWS, stop - begin)).to_pylist()})
+        return pa.Table.from_pydict(rows, schema=schema)
+
+    return _write_part(path, list(range(start, stop, BATCH_ROWS)), encode_batch)
+
+
+def _encode_bulk(job: _EncodeJob, path: str) -> int:
+    """Every row of ``job`` through gigatoken's encoder in this process, written to ``path``; returns how many. Not in a
+    forked worker, where gigatoken encodes on the calling thread alone."""
+    texts = job.dataset.data.column(job.text_field)
+
+    def encode_batch(begin: int) -> pa.Table:
+        return _bulk_rows(job, texts.slice(begin, BULK_BATCH_ROWS).combine_chunks())
+
+    return _write_part(path, list(range(0, len(texts), BULK_BATCH_ROWS)), encode_batch)
 
 
 def _part_file_name(cache_file_name: str, part: int, parts: int) -> str:
@@ -169,10 +212,13 @@ def _encode_into(job: _EncodeJob, cache_file_name: str, workers: int, threads: i
     staged = [f"{name}.staging" for name in names]
     _forked_job = job
     try:
-        with concurrent.futures.ProcessPoolExecutor(
-            workers, mp_context=multiprocessing.get_context("fork"), initializer=_start_worker, initargs=(threads,)
-        ) as pool:
-            written = list(pool.map(_encode_part, range(workers), staged))
+        if job.encode is not None:
+            written = [_encode_bulk(job, staged[0])]
+        else:
+            with concurrent.futures.ProcessPoolExecutor(
+                workers, mp_context=multiprocessing.get_context("fork"), initializer=_start_worker, initargs=(threads,)
+            ) as pool:
+                written = list(pool.map(_encode_part, range(workers), staged))
         expected = [job.bounds[part + 1] - job.bounds[part] for part in range(workers)]
         if written != expected:
             raise RuntimeError(f"Tokenizing wrote {written} rows per part where the input holds {expected}.")
@@ -222,11 +268,10 @@ def coordinated_encode_text(
         names = _part_files(cache_file_name) if load_from_cache_file else None
         if names is None:
             cpus = num_proc or 1
-            workers = max(1, min(cpus // THREADS_PER_WORKER, -(-num_rows // BATCH_ROWS)))
+            bulk = find_bulk_encoder(tokenizer)
+            workers = 1 if bulk is not None else max(1, min(cpus // THREADS_PER_WORKER, -(-num_rows // BATCH_ROWS)))
             bounds = _bounds_by_text_bytes(dataset.data.column(text_field), workers)
-            job = _EncodeJob(
-                dataset, tokenizer, max_length, text_field, append_eos, truncate, bounds, find_bulk_encoder(tokenizer)
-            )
+            job = _EncodeJob(dataset, tokenizer, max_length, text_field, append_eos, truncate, bounds, bulk)
             names = _encode_into(job, cache_file_name, workers, max(1, cpus // workers))
         return _load_parts(names)
 

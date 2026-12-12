@@ -8,15 +8,19 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+import numpy as np
+import pyarrow as pa
+
 from halo.env import env_flag
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
 
 try:
+    import awkward
     import gigatoken
 except ImportError:
-    gigatoken = None
+    awkward = gigatoken = None
 
 logger = logging.getLogger(__name__)
 
@@ -148,16 +152,32 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
     return processor
 
 
-def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]] | None:
-    """The ids ``tokenizer(texts, add_special_tokens=False)`` gives, from gigatoken's batch encoder, for a tokenizer it
-    reproduces on every probe; ``None`` without the package, under ``HALO_GIGATOKEN_HF_ENCODE=0``, or for a tokenizer
-    it cannot load or reproduce, whose ids then stay Hugging Face's. A forked worker may call what the parent found."""
+FlatEncode = Callable[[pa.Array], tuple[np.ndarray, np.ndarray]]
+
+
+def _flat_encode(encoder: Any) -> FlatEncode:
+    def encode(texts: pa.Array) -> tuple[np.ndarray, np.ndarray]:
+        """Every text's ids as one flat array and the offsets cutting it into rows, read from Arrow without a Python
+        string or list."""
+        layout = awkward.to_layout(encoder.encode_batch(awkward.from_arrow(texts))).to_ListOffsetArray64(True)
+        return np.asarray(layout.offsets), np.asarray(layout.content)
+
+    return encode
+
+
+def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> FlatEncode | None:
+    """The ids ``tokenizer(texts, add_special_tokens=False)`` gives, flat with their row offsets, from gigatoken's batch
+    encoder, for a tokenizer it reproduces on every probe; ``None`` without the package, under
+    ``HALO_GIGATOKEN_HF_ENCODE=0``, or for a tokenizer it cannot load or reproduce, whose ids then stay Hugging
+    Face's. A forked worker may call what the parent found."""
     if gigatoken is None or not env_flag("HALO_GIGATOKEN_HF_ENCODE", True):
         return None
     probes = _equivalence_probes(tokenizer)
     try:
-        encoder = gigatoken.Tokenizer(tokenizer)
-        matches = encoder.encode_batch_list(probes) == tokenizer(probes, add_special_tokens=False)["input_ids"]
+        encode = _flat_encode(gigatoken.Tokenizer(tokenizer))
+        offsets, values = encode(pa.array(probes))
+        rows = [values[start:stop].tolist() for start, stop in zip(offsets[:-1], offsets[1:], strict=True)]
+        matches = rows == tokenizer(probes, add_special_tokens=False)["input_ids"]
     except Exception as exc:  # an unsupported tokenizer raises whatever its loader raises; its ids stay HF's
         matches, reason = False, exc
     else:
@@ -167,4 +187,4 @@ def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], l
             "Encoding with Hugging Face tokenizers: gigatoken does not reproduce %s (%s).", tokenizer.name_or_path, reason
         )
         return None
-    return encoder.encode_batch_list
+    return encode
