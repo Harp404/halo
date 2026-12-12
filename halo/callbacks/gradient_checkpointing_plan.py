@@ -32,6 +32,7 @@ from halo.models.gradient_checkpointing_plan import (
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
+    refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
 )
@@ -344,6 +345,25 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     def on_train_end(self, args, state, control, **kwargs):
         if self.plan is not None:
             save_gradient_checkpointing_plan(args.output_dir, replace(self.plan, finished=True))
+
+
+def supports_gradient_checkpointing_plan(
+    training_config,
+    model,
+    parallelism_config: ParallelismConfig,
+    trainer_cls: type,
+    *,
+    packed_rows: bool,
+    multimodal_rows: bool,
+) -> bool:
+    """Whether the run can take a plan: a GPU and none of the refusals that
+    :func:`build_gradient_checkpointing_plan_callback` raises. Reads only the config and the model, so every rank
+    answers alike."""
+    if not torch.cuda.is_available():
+        return False
+    collator = {"packed_rows": packed_rows, "multimodal_rows": multimodal_rows}
+    context = build_plan_context(training_config, model, parallelism_config, trainer_cls, **collator)
+    return not refusal_reasons(context)
 
 
 def build_gradient_checkpointing_plan_callback(

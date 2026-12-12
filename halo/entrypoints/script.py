@@ -16,7 +16,10 @@ from transformers import TrainingArguments
 from halo.callbacks.balancing import configure_moe_balancing
 from halo.callbacks.early_stop import StopsTrainingEarly
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
-from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
+from halo.callbacks.gradient_checkpointing_plan import (
+    build_gradient_checkpointing_plan_callback,
+    supports_gradient_checkpointing_plan,
+)
 from halo.config_validation import differs_from_default
 from halo.configs.parallelism_arguments import (
     parallelism_config_from_args,
@@ -30,7 +33,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import nccl_timeout
+from halo.env import env_flag, nccl_timeout
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
@@ -241,7 +244,13 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
-    if args.gradient_checkpointing_plan == "auto":
+    collator = {"packed_rows": packed_rows, "multimodal_rows": multimodal_rows}
+    # Under HALO_AUTO_CHECKPOINTING_PLAN a run left at the default plans wherever no refusal applies; "auto" in the
+    # config still raises on one.
+    planned_by_default = env_flag("HALO_AUTO_CHECKPOINTING_PLAN") and supports_gradient_checkpointing_plan(
+        training_config, model, context.parallelism_config, context.trainer_cls, **collator
+    )
+    if args.gradient_checkpointing_plan == "auto" or planned_by_default:
         callbacks.append(
             build_gradient_checkpointing_plan_callback(
                 training_config,

@@ -965,5 +965,29 @@ def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, pr
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
 
 
+
+def test_rows_that_all_hold_max_length_plan_as_packed():
+    """No micro-batch of such rows outgrows another, so the plan may measure any one; a shorter row ends that."""
+    module = load_script_module("scripts/training/sft.py", "halo_test_sft_uniform_rows")
+    full = Dataset.from_dict({"input_ids": [[1] * SEQ, [2] * SEQ]})
+    assert module._rows_hold_max_length(full, SEQ)
+    assert not module._rows_hold_max_length(Dataset.from_dict({"input_ids": [[1] * SEQ, [2] * (SEQ - 1)]}), SEQ)
+    assert not module._rows_hold_max_length(full, None)
+    assert not module._rows_hold_max_length(full.select([]), SEQ)
+    assert not module._rows_hold_max_length(full.to_iterable_dataset(), SEQ)
+
+
+def test_a_run_supports_a_plan_on_a_gpu_with_no_refusal(monkeypatch):
+    def supports(context, cuda=True):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+        monkeypatch.setattr(plan_callback, "build_plan_context", lambda *args, **kwargs: context)
+        return plan_callback.supports_gradient_checkpointing_plan(
+            None, None, None, _PlainTrainer, packed_rows=True, multimodal_rows=False
+        )
+
+    assert supports(_CLEAN)
+    assert not supports(dataclasses.replace(_CLEAN, packed_rows=False))
+    assert not supports(_CLEAN, cuda=False)
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

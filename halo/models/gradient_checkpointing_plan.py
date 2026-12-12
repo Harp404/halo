@@ -96,7 +96,8 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
     if not ctx.packed_rows:
         reasons.append(
             "the collator does not pack the rows, so micro-batches vary in token count and the measured step need "
-            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed)"
+            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed, and "
+            "takes rows that all hold max_length tokens as packed)"
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
