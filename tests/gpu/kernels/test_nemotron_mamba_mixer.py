@@ -51,12 +51,11 @@ _IN_PROJ_SCALE = 50.0
 _ISOLATED = 2e-2
 _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
-# fp32 on CUDA against the CPU: causal-conv1d's kernel and the Triton gated norm against their eager forms.
-_NARROW_DEVICES = 1e-3
 # fla's bf16 operands against upstream's fp32 scan, output and every gradient; measured at most 4.3e-3.
 _FLA_SCAN = 1e-2
-# The gate's gradient summed over key blocks in another order (measured 1.5e-7).
-_GATE_GRADIENT_ORDER = 1e-6
+# The gate's gradient sums over key blocks in another order and reads bf16 states where fla reads fp32 ones
+# (measured 1.0e-6 at 8,192 tokens).
+_GATE_GRADIENT_ORDER = 5e-6
 # The grouped query/key gradient kernel against Halo's torch form, which sums in another order (measured at most 3.8e-5
 # on H200); a miscompile like fla #640's moves dk and dg by order one.
 _GROUPED_DQKWG = 2e-4
@@ -294,7 +293,8 @@ def _scan_results(grouped: bool, q, k, v, g, initial_state=None, cu_seqlens=None
 
 def test_the_grouped_scan_equals_flas(device: torch.device, case: str) -> None:
     """Bit-equal to fla's scan on per-head copies of the group's query and key, the state and query/key-gradient
-    kernels being fla's with the key read by group; the gate's gradient sums its key blocks in another order."""
+    kernels being fla's with the key read by group; the gate's gradient sums its key blocks in another order and
+    reads the backward's bf16 states."""
     config = NEMOTRON_H_RELEASE_TEXT_CONFIG
     key_heads, value_heads = config["n_groups"], config["mamba_num_heads"]
     key_dim, value_dim = config["ssm_state_size"], config["mamba_head_dim"]
@@ -521,7 +521,7 @@ def test_a_narrow_mixer_takes_the_torch_scan(device: torch.device) -> None:
     on CUDA through the torch scan, as on the CPU, instead of raising in a kernel."""
     config = NemotronHConfig(**tiny_lightning_config())
     config._attn_implementation = "sdpa"
-    layer = next(i for i, kind in enumerate(config.layers_block_type) if kind == "mamba")
+    layer = next(i for i, kind in enumerate(config.layers_block_type) if kind in ("mamba", "linear_attention"))
     torch.manual_seed(_SEED)
     block = nemotron_modeling.NemotronHBlock(config, layer_idx=layer).float()
     assert min(block.mixer.head_dim, block.mixer.ssm_state_size) < 16, "premise: a mixer narrower than a dot"
@@ -531,14 +531,14 @@ def test_a_narrow_mixer_takes_the_torch_scan(device: torch.device) -> None:
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     for where in ("cpu", device):
         model = copy.deepcopy(block).to(where)
-        leaf = hidden.to(where).requires_grad_(True)
+        leaf = hidden.detach().to(where).requires_grad_(True)
         model(leaf).square().mean().backward()
         results.append((leaf.grad.cpu(), {n: p.grad.cpu() for n, p in model.named_parameters() if p.grad is not None}))
     (cpu_input, cpu_params), (gpu_input, gpu_params) = results
     errors = {"input": fro_rel_err(gpu_input, cpu_input)}
     errors |= {name: fro_rel_err(gpu_params[name], want) for name, want in cpu_params.items()}
     log(f"  narrow mixer, CUDA against CPU: worst {max(errors.values()):.1e} ({max(errors, key=errors.get)})")
-    assert max(errors.values()) <= _NARROW_DEVICES, errors
+    assert max(errors.values()) <= _FP32_SCAN, errors
 
 
 def test_the_relu_squared_kernel_equals_the_modelings(device: torch.device) -> None:

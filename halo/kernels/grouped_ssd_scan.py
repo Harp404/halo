@@ -347,7 +347,9 @@ def grouped_scan_backward(q, k, v, scale, initial_state, cu_seqlens, context, do
     sequences, _, chunk_offsets, chunk_indices = layout
     K, V, key_heads, value_heads = q.shape[-1], v.shape[-1], q.shape[2], v.shape[2]
     do = do.contiguous()
-    h, _ = _forward_states(k, v, g, initial_state, False, cu_seqlens, layout, torch.float32)
+    # In the input's dtype, as every kernel reading the states casts them to it before its dots: fp32 states only
+    # doubled their traffic, moving no gradient but the gate's, by about 1e-6.
+    h, _ = _forward_states(k, v, g, initial_state, False, cu_seqlens, layout, k.dtype)
     dh = torch.empty_like(h)
     dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else None
     _grouped_bwd_dh_kernel[_state_grid(K, V, sequences, value_heads)](
