@@ -22,7 +22,8 @@ _STATE_CONFIGS = [
     for block_k in (32, 64)
     for block_v in (32, 64)
     for warps in (2, 4, 8)
-    for stages in (2, 3)
+    # Four stages ran the forward state kernel fastest at Lightning's shape on an H200 (186 against 193 us).
+    for stages in (2, 3, 4)
 ]
 
 
