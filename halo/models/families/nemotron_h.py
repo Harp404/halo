@@ -29,6 +29,8 @@ from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.env import env_flag
+from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -44,6 +46,13 @@ FLA_SCAN_INPUT_DTYPE = torch.bfloat16
 REPLAY_BUDGET_FRACTION = 0.75
 # Tokens of a warm-up row: the fused scan's autotuner keys on no length, so what it picks here serves every row.
 WARM_TOKENS = 4096
+# Share of a device's memory a step's measured peak and the activations adaptive checkpointing keeps may reach together.
+CHECKPOINT_BUDGET_FRACTION = 0.85
+# Margin on a kept layer's measured activations: an MoE layer's moves with the tokens routed to the rank's experts.
+KEPT_LAYER_MARGIN = 1.25
+# Block types whose forward adaptive checkpointing may keep instead of recomputing, cheapest per byte first; the
+# release's blocks name attention ``full_attention`` though its config lists ``attention``.
+KEEPABLE_BLOCK_TYPES = ("full_attention", "attention", "moe")
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
@@ -529,6 +538,107 @@ def _patch_peft_mamba_target_check(stock_check) -> None:
     peft_tuners_utils._check_lora_target_modules_mamba = check
 
 
+class _CheckpointPlan:
+    """One backbone's adaptive checkpointing. Forward 1 runs every layer checkpointed; forward 2 keeps the last layer
+    of each keepable type and measures what keeping one costs against a checkpointed one of its type; forward 3 keeps
+    as many of each as the measured peak leaves room for, the least any rank fits, and the set holds from then on."""
+
+    def __init__(self):
+        self.forwards = 0
+        self.deltas: dict[tuple[str, bool], int] = {}
+        self.hooks: list = []
+
+    def before_forward(self, layers: nn.ModuleList, device: torch.device) -> None:
+        self.forwards += 1
+        typed = {kind: [layer for layer in layers if layer.block_type == kind] for kind in KEEPABLE_BLOCK_TYPES}
+        if self.forwards == 2:
+            for layers_of_type in typed.values():
+                if len(layers_of_type) > 1:
+                    layers_of_type[-1].gradient_checkpointing = False
+                    self._measure(layers_of_type[-1], kept=True)
+                    self._measure(layers_of_type[0], kept=False)
+        elif self.forwards == 3:
+            self._keep(typed, device)
+
+    def after_forward(self) -> None:
+        for hook in self.hooks:
+            hook.remove()
+        self.hooks.clear()
+
+    def _measure(self, layer: nn.Module, kept: bool) -> None:
+        """Bytes the layer leaves allocated: its output, plus what autograd saves when it is kept."""
+        start = {}
+        key = (layer.block_type, kept)
+        self.hooks.append(layer.register_forward_pre_hook(lambda *_: start.update(bytes=torch.cuda.memory_allocated())))
+        self.hooks.append(
+            layer.register_forward_hook(
+                lambda *_: self.deltas.__setitem__(key, torch.cuda.memory_allocated() - start["bytes"])
+            )
+        )
+
+    def _keep(self, typed: dict[str, list[nn.Module]], device: torch.device) -> None:
+        room = CHECKPOINT_BUDGET_FRACTION * torch.cuda.get_device_properties(device).total_memory
+        room -= torch.cuda.max_memory_allocated(device)
+        counts = []
+        for kind, layers_of_type in typed.items():
+            cost = KEPT_LAYER_MARGIN * max(self.deltas.get((kind, True), 0) - self.deltas.get((kind, False), 0), 1)
+            probe = 1 if len(layers_of_type) > 1 else 0
+            # The probe's own activations are already inside the measured peak.
+            count = min(len(layers_of_type), probe + max(int(room // cost), 0)) if probe else 0
+            room -= (count - probe) * cost
+            counts.append(count)
+        agreed = combine_across_ranks(
+            counts, lambda every: [min(column) for column in zip(*every, strict=True)], what="kept layer counts"
+        )
+        for layers_of_type, count in zip(typed.values(), agreed, strict=True):
+            for index, layer in enumerate(layers_of_type):
+                layer.gradient_checkpointing = index >= len(layers_of_type) - count
+        if is_global_main_process():
+            kept = dict(zip(typed, agreed, strict=True))
+            logger.info(f"Adaptive checkpointing keeps {kept} of {({k: len(v) for k, v in typed.items()})} layers")
+
+
+def _checkpoint_plan(backbone: nn.Module, layers: nn.ModuleList) -> _CheckpointPlan | None:
+    """The backbone's plan when it trains on CUDA with every layer of the model checkpointed at its first forward;
+    ``None`` elsewhere, and under ``HALO_ADAPTIVE_CHECKPOINTING=0``."""
+    plan = backbone.__dict__.get("_halo_checkpoint_plan")
+    if plan is not None:
+        return plan
+    eligible = (
+        env_flag("HALO_ADAPTIVE_CHECKPOINTING", True)
+        and backbone.training
+        and torch.is_grad_enabled()
+        and len(layers) == backbone.config.num_hidden_layers
+        and all(layer.gradient_checkpointing for layer in layers)
+        and next(backbone.parameters()).is_cuda
+    )
+    if not eligible:
+        return None
+    backbone.__dict__["_halo_checkpoint_plan"] = plan = _CheckpointPlan()
+    return plan
+
+
+def _patch_backbone_forward() -> None:
+    """Adaptive checkpointing around Nemotron-H's backbone forward (:class:`_CheckpointPlan`): with the row's
+    ``gradient_checkpointing`` on, attention and MoE layers that fit in memory run their forward once instead of
+    twice. Every rank runs its backbone's forwards in step, so the plan's one collective matches across ranks."""
+    backbone_cls = nemotron_modeling.NemotronHModel
+    original_forward = backbone_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, *args, **kwargs):
+        plan = _checkpoint_plan(self, self.layers) if self.training and torch.is_grad_enabled() else None
+        if plan is not None and plan.forwards < 3:
+            plan.before_forward(self.layers, next(self.parameters()).device)
+        try:
+            return original_forward(self, *args, **kwargs)
+        finally:
+            if plan is not None:
+                plan.after_forward()
+
+    patch_layer_forward(backbone_cls, forward)
+
+
 def _patch_radio_layer_scale() -> None:
     """The release stores no ``lambda1`` and neither engine reads one, so a trained value would serve as 1.0. A buffer,
     since an eager load of a checkpoint carrying it would turn a frozen parameter trainable again."""
@@ -605,6 +715,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_gated_norm()
     _patch_relu_squared()
+    _patch_backbone_forward()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_nemotron_h_kernels)

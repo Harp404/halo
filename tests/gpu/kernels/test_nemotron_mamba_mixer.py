@@ -5,9 +5,11 @@ upstream's, fla's scan equals it to bf16 operands, the grouped scan equals fla's
 SSD kernels equal their eager forms, and the recompute stays under its per-token memory bar."""
 
 import functools
+import os
 import statistics
 import sys
 import time
+from unittest import mock
 
 import torch
 import triton
@@ -31,6 +33,7 @@ from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
+from tests.common.nemotron_h import tiny_lightning_config
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 from tests.common.rank_log import log
 
@@ -512,6 +515,49 @@ def test_the_load_warmup_leaves_no_kernel_to_compile(device: torch.device) -> No
     assert _compiled_triton_variants() == warmed
 
 
+# Two of each block type, so adaptive checkpointing probes one of each and may keep the other.
+_ADAPTIVE_LAYOUT = ("mamba", "moe", "attention", "mamba", "moe", "attention")
+# HF's eager MoE scatters with atomics, so even two all-checkpointed runs differ by about this much.
+_ADAPTIVE_GRADIENT = 1e-2
+
+
+def _adaptive_run(device: torch.device, adaptive: bool) -> tuple[dict[str, bool], dict[str, torch.Tensor]]:
+    """Four training steps of a tiny Lightning with reentrant checkpointing: which block types the plan kept, and the
+    last step's gradients."""
+    config = NemotronHConfig(**{**tiny_lightning_config(), "layers_block_type": list(_ADAPTIVE_LAYOUT)})
+    config.num_hidden_layers = len(_ADAPTIVE_LAYOUT)
+    config._attn_implementation = "sdpa"
+    with mock.patch.dict(os.environ, {"HALO_ADAPTIVE_CHECKPOINTING": "1" if adaptive else "0"}):
+        torch.manual_seed(_SEED)
+        model = nemotron_modeling.NemotronHForCausalLM(config).to(device=device, dtype=torch.bfloat16).train()
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+        generator = torch.Generator(device).manual_seed(1)
+        ids = torch.randint(0, config.vocab_size, (1, 1024), device=device, generator=generator)
+        for _ in range(4):
+            model.zero_grad(set_to_none=True)
+            model(input_ids=ids, labels=ids).loss.backward()
+    kept = {layer.block_type: True for layer in model.model.layers if not layer.gradient_checkpointing}
+    return kept, {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
+
+
+def test_adaptive_checkpointing_keeps_layers_and_no_gradient_moves(device: torch.device) -> None:
+    """With room, the plan keeps MoE and attention layers' forwards and the gradients are an all-checkpointed run's;
+    under the knob it keeps none."""
+    kept, adaptive = _adaptive_run(device, adaptive=True)
+    assert "moe" in kept and kept.keys() & {"attention", "full_attention"}, kept
+    kept_off, reference = _adaptive_run(device, adaptive=False)
+    assert not kept_off, kept_off
+    for name, want in reference.items():
+        assert fro_rel_err(adaptive[name], want) <= _ADAPTIVE_GRADIENT, name
+
+
+def test_adaptive_checkpointing_keeps_nothing_without_room(device: torch.device) -> None:
+    """With no budget the plan keeps no layer, the probes included."""
+    with mock.patch.object(nemotron_h, "CHECKPOINT_BUDGET_FRACTION", 0.0):
+        kept, _ = _adaptive_run(device, adaptive=True)
+    assert not kept, kept
+
+
 def test_the_relu_squared_kernel_equals_the_modelings(device: torch.device) -> None:
     """The patched relu2, bit for bit upstream's ``ReLUSquaredActivation`` forward and backward: zeros, negatives, NaN,
     a partial last block and an empty input, in bf16 and fp32."""
@@ -600,6 +646,16 @@ def run(ctx):
         checks,
         "the_relu_squared_kernel_equals_the_modelings",
         lambda: test_the_relu_squared_kernel_equals_the_modelings(device),
+    )
+    record_check(
+        checks,
+        "adaptive_checkpointing_keeps_layers_and_no_gradient_moves",
+        lambda: test_adaptive_checkpointing_keeps_layers_and_no_gradient_moves(device),
+    )
+    record_check(
+        checks,
+        "adaptive_checkpointing_keeps_nothing_without_room",
+        lambda: test_adaptive_checkpointing_keeps_nothing_without_room(device),
     )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):
