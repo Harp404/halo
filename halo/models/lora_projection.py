@@ -6,12 +6,16 @@ import functools
 
 import torch
 from peft.tuners.lora.layer import Linear
-from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 UPSTREAM_LORA_LINEAR_FORWARD = Linear.forward
+
+
+def _is_plain(tensor: torch.Tensor) -> bool:
+    """Not a subclass that dispatches its own ops, such as a sharded parameter, which ``addmm`` cannot mix in."""
+    return type(tensor).__torch_dispatch__ is torch.Tensor.__torch_dispatch__
 
 
 def _takes_addmm(layer: Linear, x: torch.Tensor, args: tuple, kwargs: dict) -> bool:
@@ -39,7 +43,8 @@ def _lora_linear_forward(self, x, *args, **kwargs):
         lora_a, lora_b = self.lora_A[adapter], self.lora_B[adapter]
         hidden = lora_a(self.lora_dropout[adapter](self._cast_input_dtype(x, lora_a.weight.dtype)))
         weight = lora_b.weight
-        if lora_b.bias is not None or isinstance(weight, DTensor) or not result.dtype == hidden.dtype == weight.dtype:
+        plain = _is_plain(weight) and _is_plain(hidden) and _is_plain(result)
+        if lora_b.bias is not None or not plain or not result.dtype == hidden.dtype == weight.dtype:
             result = result + lora_b(hidden) * self.scaling[adapter]
             continue
         flat = torch.addmm(
