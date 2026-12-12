@@ -1,12 +1,15 @@
 """Launch options for FLA's autotuned Triton kernels, set before a loaded model's first launch: under
 ``HALO_FLA_L2NORM_FIXED_NB``, the q/k L2 norm on one compiled kernel and one tuned config per feature width and
-dtype; on every run, the torch gated chunk backward where fla refuses its Triton kernel."""
+dtype; on every run, the torch gated chunk backward where fla refuses its Triton kernel, and on Hopper more launch
+configs for the chunked scan's output kernel."""
 
 import ast
 
 import torch
 import torch.nn as nn
+import triton
 from fla.modules import l2norm as fla_l2norm
+from fla.ops.common import chunk_o as fla_chunk_o
 from triton.runtime.autotuner import Autotuner
 
 from halo.env import env_flag
@@ -17,6 +20,12 @@ _L2NORM_LAUNCH_NB = 1
 # One FLA NB bucket of rows (``cdiv(rows, 2048 * 32)``): the single tuned config is picked at a size a packed run reaches.
 _L2NORM_WARM_ROWS = 2048 * 32
 _L2NORM_WARM_DTYPES = (torch.bfloat16, torch.float16)
+# Whole 128-wide key blocks of 4 warps, which fla does not offer: on an H200 at Nemotron-H Lightning's scan (8,192
+# tokens, 8 key heads of 128, 64 value heads of 64) they ran the output kernel in 119.7 us against 135.9 for fla's own
+# pick, its output bit-equal.
+_HOPPER_CHUNK_O_CONFIGS = tuple(
+    triton.Config({"BK": 128, "BV": 64}, num_warps=4, num_stages=stages) for stages in (2, 3, 4)
+)
 
 
 def triton_autotuner(kernel) -> Autotuner | None:
@@ -107,9 +116,25 @@ def warm_fla_l2norm(model: nn.Module) -> None:
         _warm_l2norm_width(width, device)
 
 
+def widen_hopper_chunk_output_configs() -> None:
+    """Idempotent: on a Hopper device, the chunked scan's output kernel also autotunes over whole 128-wide key blocks."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        return
+    tuner = triton_autotuner(fla_chunk_o.chunk_fwd_kernel_o)
+    if tuner is None:
+        raise RuntimeError(
+            "fla's chunk_fwd_kernel_o is not an autotuned Triton kernel here, so its Hopper launch configs cannot be "
+            "added; check the pinned flash-linear-attention release."
+        )
+    present = {str(config) for config in tuner.configs}
+    tuner.configs.extend(config for config in _HOPPER_CHUNK_O_CONFIGS if str(config) not in present)
+
+
 def apply_fla_launch_options() -> None:
     """Idempotent; run before a loaded model's first FLA launch: the torch gated chunk backward fla selects where it
-    refuses its Triton kernel, and the constant-NB q/k norm under ``HALO_FLA_L2NORM_FIXED_NB``."""
+    refuses its Triton kernel, the Hopper output-kernel configs, and the constant-NB q/k norm under
+    ``HALO_FLA_L2NORM_FIXED_NB``."""
     register_torch_gated_backward()
+    widen_hopper_chunk_output_configs()
     if uses_fla_l2norm_fixed_nb():
         patch_fla_l2norm_nb()

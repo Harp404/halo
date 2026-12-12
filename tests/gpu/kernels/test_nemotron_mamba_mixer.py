@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 import triton
 from causal_conv1d import causal_conv1d_fn
+from fla.ops.common import chunk_o as fla_chunk_o
 from fla.ops.simple_gla import chunk_simple_gla
 from peft import LoraConfig, inject_adapter_in_model
 from torch.utils.checkpoint import checkpoint
@@ -21,7 +22,7 @@ from transformers import NemotronHConfig
 from transformers.activations import ReLUSquaredActivation
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
-from halo.kernels import grouped_ssd_scan
+from halo.kernels import fla_launch, grouped_ssd_scan
 from halo.kernels.gated_delta_backward import (
     chunk_bwd_dqkwg_torch,
     register_torch_gated_backward,
@@ -589,6 +590,38 @@ def test_a_narrow_mixer_takes_the_torch_scan(device: torch.device) -> None:
     assert max(errors.values()) <= _FP32_SCAN, errors
 
 
+def test_the_widened_output_configs_equal_flas_pick(device: torch.device) -> None:
+    """On Hopper the scan's output kernel also tunes over whole 128-wide key blocks; at the release's shape each added
+    config writes fla's own pick's output bit for bit."""
+    if torch.cuda.get_device_capability(device) != (9, 0):
+        return
+    config = NEMOTRON_H_RELEASE_TEXT_CONFIG
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    shape = (1, _ROW_TOKENS)
+
+    def draw(*rest, scale=1.0):
+        return (scale * torch.randn(*shape, *rest, generator=generator, device=device)).bfloat16()
+
+    q, k = (draw(config["n_groups"], config["ssm_state_size"], scale=0.3) for _ in range(2))
+    v = draw(config["mamba_num_heads"], config["mamba_head_dim"])
+    gate = -0.2 * torch.rand(*shape, config["mamba_num_heads"], generator=generator, device=device)
+    gate, layout = grouped_ssd_scan.grouped_scan_context(gate, None, None)
+    states, _ = grouped_ssd_scan._forward_states(k, v, gate, None, False, None, layout, k.dtype)
+    tuner = fla_launch.triton_autotuner(fla_chunk_o.chunk_fwd_kernel_o)
+    configs = list(tuner.configs)
+
+    def output(launch):
+        tuner.configs, tuner.cache = [launch], {}
+        return fla_chunk_o.chunk_fwd_o(q, k, v, states, g=gate, scale=1.0, state_v_first=True, chunk_size=64)
+
+    try:
+        stock = output(next(launch for launch in configs if launch.kwargs == {"BK": 64, "BV": 64}))
+        for launch in fla_launch._HOPPER_CHUNK_O_CONFIGS:
+            assert torch.equal(output(launch), stock), launch
+    finally:
+        tuner.configs, tuner.cache = configs, {}
+
+
 def test_the_relu_squared_kernel_equals_the_modelings(device: torch.device) -> None:
     """The patched relu2, bit for bit upstream's ``ReLUSquaredActivation`` forward and backward: zeros, negatives, NaN,
     a partial last block and an empty input, in bf16 and fp32."""
@@ -686,6 +719,11 @@ def run(ctx):
     )
     record_check(
         checks, "a_narrow_mixer_takes_the_torch_scan", lambda: test_a_narrow_mixer_takes_the_torch_scan(device)
+    )
+    record_check(
+        checks,
+        "the_widened_output_configs_equal_flas_pick",
+        lambda: test_the_widened_output_configs_equal_flas_pick(device),
     )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):
