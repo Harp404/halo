@@ -324,11 +324,12 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
 
 def _takes_fused_scan(mixer, hidden_states, cache) -> bool:
     """A training row on CUDA with ``causal-conv1d`` and the SiLU conv, whose norm groups hold whole heads of a
-    power-of-two size, as the fused kernels read them; a cache's carried state takes upstream's forward and the scan
-    patch."""
+    power-of-two size, and whose heads and states are at least the 16 wide a tensor-core dot takes, as the fused
+    kernels read them; a cache's carried state takes upstream's forward and the scan patch."""
     group_size, head_dim = mixer.norm.group_size, mixer.head_dim
     return (
         cache is None
+        and min(head_dim, mixer.ssm_state_size) >= 16
         and hidden_states.is_cuda
         and mixer.activation in ("silu", "swish")
         and is_causal_conv1d_available()
