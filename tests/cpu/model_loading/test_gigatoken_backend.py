@@ -5,7 +5,6 @@ optional extra."""
 import pickle
 
 import numpy as np
-import pyarrow as pa
 import pytest
 from datasets import Dataset
 from PIL import Image
@@ -243,7 +242,7 @@ def test_bulk_encodes_take_gigatoken_only_where_it_reproduces_the_tokenizer(monk
 
     encode = find_bulk_encoder(tokenizer)
     assert encode is not None
-    offsets, values = encode(pa.array(texts))
+    offsets, values = encode(texts)
     rows = [values[start:stop].tolist() for start, stop in zip(offsets[:-1], offsets[1:], strict=True)]
     assert rows == tokenizer(texts, add_special_tokens=False)["input_ids"]
 

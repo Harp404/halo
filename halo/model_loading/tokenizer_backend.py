@@ -9,7 +9,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
-import pyarrow as pa
 
 from halo.env import env_flag
 
@@ -152,39 +151,35 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
     return processor
 
 
-FlatEncode = Callable[[pa.Array], tuple[np.ndarray, np.ndarray]]
+FlatEncode = Callable[[list[str]], tuple[np.ndarray, np.ndarray]]
 
 
-def _flat_encode(encoder: Any) -> FlatEncode:
-    def encode(texts: pa.Array) -> tuple[np.ndarray, np.ndarray]:
-        """Every text's ids as one flat array and the offsets cutting it into rows, read from Arrow without a Python
-        string or list."""
-        layout = awkward.to_layout(encoder.encode_batch(awkward.from_arrow(texts))).to_ListOffsetArray64(True)
-        return np.asarray(layout.offsets), np.asarray(layout.content)
-
-    return encode
+def _flatten(rows: Any) -> tuple[np.ndarray, np.ndarray]:
+    """gigatoken's ragged batch as its rows' offsets into one flat id array, and that array."""
+    offsets = np.concatenate(([0], np.cumsum(np.asarray(awkward.num(rows)))))
+    return offsets, awkward.to_numpy(awkward.flatten(rows))
 
 
 def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> FlatEncode | None:
     """The ids ``tokenizer(texts, add_special_tokens=False)`` gives, flat with their row offsets, from gigatoken's batch
     encoder, for a tokenizer it reproduces on every probe; ``None`` without the package, under
     ``HALO_GIGATOKEN_HF_ENCODE=0``, or for a tokenizer it cannot load or reproduce, whose ids then stay Hugging
-    Face's. A forked worker may call what the parent found."""
+    Face's."""
     if gigatoken is None or not env_flag("HALO_GIGATOKEN_HF_ENCODE", True):
         return None
     probes = _equivalence_probes(tokenizer)
     try:
-        encode = _flat_encode(gigatoken.Tokenizer(tokenizer))
-        offsets, values = encode(pa.array(probes))
-        rows = [values[start:stop].tolist() for start, stop in zip(offsets[:-1], offsets[1:], strict=True)]
-        matches = rows == tokenizer(probes, add_special_tokens=False)["input_ids"]
+        encoder = gigatoken.Tokenizer(tokenizer)
+        encoded = encoder.encode_batch(probes)
     except Exception as exc:  # an unsupported tokenizer raises whatever its loader raises; its ids stay HF's
-        matches, reason = False, exc
-    else:
-        reason = "ids differ on the equivalence probes"
-    if not matches:
+        logger.info("Encoding with Hugging Face tokenizers: gigatoken cannot run %s (%s).", tokenizer.name_or_path, exc)
+        return None
+    offsets, values = _flatten(encoded)
+    rows = [values[start:stop].tolist() for start, stop in zip(offsets[:-1], offsets[1:], strict=True)]
+    if rows != tokenizer(probes, add_special_tokens=False)["input_ids"]:
         logger.info(
-            "Encoding with Hugging Face tokenizers: gigatoken does not reproduce %s (%s).", tokenizer.name_or_path, reason
+            "Encoding with Hugging Face tokenizers: gigatoken's ids differ from %s's on the equivalence probes.",
+            tokenizer.name_or_path,
         )
         return None
-    return encode
+    return lambda texts: _flatten(encoder.encode_batch(texts))

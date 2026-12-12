@@ -116,7 +116,7 @@ def _bulk_rows(job: _EncodeJob, texts: pa.Array) -> pa.Table:
     if pa.types.is_null(texts.type):
         texts = texts.cast(pa.string())
     kept = pc.fill_null(pc.greater(pc.binary_length(texts), 0), False).to_numpy(zero_copy_only=False)
-    offsets, values = job.encode(pc.fill_null(texts, ""))
+    offsets, values = job.encode(pc.fill_null(texts, "").to_pylist())
     taken = np.diff(offsets)
     if cap is not None:
         taken = np.minimum(taken, cap)
