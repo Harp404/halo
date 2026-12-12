@@ -17,6 +17,7 @@ from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
+from halo.models.lora_projection import patch_lora_linear_forward
 from halo.models.moe.family_specs import MODELOPT_QUANT_METHOD
 from halo.runtime.ranks import is_global_main_process
 
@@ -127,7 +128,8 @@ def finalize_loaded_model(
     ``torch.empty_like``, and a remote-code ``_init_weights`` without ``super()`` never repairs them: a zero inv_freq
     degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options (naming a torch gated backward on rank
     0), attaches external tables and warms the kernels the model's family registered and the q/k norm of its
-    gated-delta-rule layers (rank-local, unfenced). A config claiming experts the load dequantized loses its
+    gated-delta-rule layers (rank-local, unfenced), and routes PEFT's LoRA ``Linear`` through one ``addmm`` per adapter
+    (:mod:`halo.models.lora_projection`). A config claiming experts the load dequantized loses its
     ``quantization_config``."""
     apply_buffer_repairs(model)
     drop_dequantized_quantization_config(model)
@@ -138,3 +140,4 @@ def finalize_loaded_model(
     attach_external_tables(model, weights_dir, checkpoint_name)
     warm_registered_kernels(model)
     warm_fla_l2norm(model)
+    patch_lora_linear_forward()

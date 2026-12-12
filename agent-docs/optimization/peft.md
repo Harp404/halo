@@ -316,6 +316,14 @@ an active adapter that trains holds, less the weights its variant keeps frozen, 
 
 ## Measured cost
 
+Since the tables below, a vanilla LoRA adapter on a dense `Linear` takes its up-projection, scale and add as one
+`addmm` on CUDA (`halo/models/lora_projection.py`, installed by `finalize_loaded_model`): one rounding where PEFT's
+eager form rounds three times, and one kernel each way where it launches three. On one H200 at 8,192 tokens and r=32
+an adapter's forward and backward took 0.543 ms against 0.646 ms on a 2688→10304 projection, 0.198 against 0.235 on
+4096→2688 and 0.249 against 0.297 on 2688→4096, at the same error against fp64. A disabled, merged, DoRA or biased
+adapter, a mixed batch, a sharded up-projection and CPU take PEFT's own forward; `HALO_LORA_ADDMM=0` keeps it
+everywhere.
+
 Both tables measured on the Blackwell image, Halo 1.1.0 or earlier.
 
 Dense — 1× B300 (SM103), `DistributedSFTTrainer`, AdamWBF16, Liger, FA4, Qwen3-8B, seq 16384, BS=1, GC,
