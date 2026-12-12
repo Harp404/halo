@@ -18,6 +18,7 @@ from torch import nn
 from transformers.activations import ReLUSquaredActivation
 from transformers.utils.import_utils import is_causal_conv1d_available
 
+from halo.env import env_flag
 from halo.kernels.grouped_gated_norm import grouped_gated_rms_norm
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_scan_norm import mamba_mixer, replayed_linear
@@ -29,7 +30,6 @@ from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
-from halo.env import env_flag
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.ranks import is_global_main_process
 
