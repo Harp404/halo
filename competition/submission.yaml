@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "opt-nemotron"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,10 +31,10 @@ track: ""
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Nemotron-H Lightning: one fused Mamba op with replayed recompute, and Halo's checkpointing plan for fixed-length rows"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "SFT step time (main row nemotron-3.5-lightning-sft-ep8), with the tokenization and data-processing rows in the same entry. Mamba: Lightning's 23 Mamba mixers run between their projections as one autograd op (halo/kernels/mamba_scan_norm.py): causal conv, time step, x*dt, a grouped SSD scan whose value heads read their group's shared B and C without a copy (halo/kernels/grouped_ssd_scan.py, state and query/key-gradient kernels adapted from fla), and the D skip with the grouped gated norm in one Triton kernel each way; inside Halo's reentrant checkpoint the first pass keeps both projections' outputs and the scan's inputs and the recompute replays them, under a per-device memory ledger; every kernel is warmed at load. Experts: relu2 as one bit-identical kernel each way. Checkpointing: Halo's gradient_checkpointing_plan accepts rows that all hold max_length tokens (every kit SFT row) and runs by opt-in (HALO_AUTO_CHECKPOINTING_PLAN=1) where it refuses nothing. LoRA: each dense adapter's up-projection, scale and add as one addmm. Tokenization and data processing: raw text encoded in worker processes on their own Rust threads, encode overlapping the Arrow write, and under tokenizer_backend: hf gigatoken's encoder where it reproduces the tokenizer's ids (organizer-approved)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -89,12 +89,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "the reference kit's UltraChat rows (SFT) and FineWeb-Edu sample (tokenization, data processing)"
+  subset: "kit canonical rows"
+  dataset_reason: "The reference rows fix their own data; the kit builds it identically for both sides."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -156,10 +156,13 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents:            # coding agents used
+  - {name: "Claude Code", model: "claude-opus-5-5"}
 notes: ""           # free form: anything else the judges should know
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra:             # every value a quoted string
+  model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
+  reference_row: "nemotron-3.5-lightning-sft-ep8"
