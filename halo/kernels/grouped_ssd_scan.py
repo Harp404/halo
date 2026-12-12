@@ -204,6 +204,7 @@ def _grouped_bwd_dqkwg_kernel(
     cu_seqlens,
     chunk_indices,
     scale,
+    out_stride,
     B,
     T,
     H: tl.constexpr,
@@ -274,15 +275,17 @@ def _grouped_bwd_dqkwg_kernel(
         tl.store(dg + i_k * all * HV + (bos + o_t) * HV + i_hv, b_dg, mask=m_t)
         b_dq_group += b_dq.to(dq.dtype.element_ty).to(tl.float32)
         b_dk_group += b_dk.to(dk.dtype.element_ty).to(tl.float32)
-    p_qk = (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
-    tl.store(dq + p_qk, b_dq_group.to(dq.dtype.element_ty), mask=m_qk)
-    tl.store(dk + p_qk, b_dk_group.to(dk.dtype.element_ty), mask=m_qk)
+    p_out = (bos + o_t[:, None]) * out_stride + i_h * K + o_k[None, :]
+    tl.store(dq + p_out, b_dq_group.to(dq.dtype.element_ty), mask=m_qk)
+    tl.store(dk + p_out, b_dk_group.to(dk.dtype.element_ty), mask=m_qk)
 
 
-def _grouped_dqkwg(q, k, v, do, h, dh, g, scale, cu_seqlens, chunks, chunk_indices):
+def _grouped_dqkwg(q, k, v, do, h, dh, g, scale, cu_seqlens, chunks, chunk_indices, out=None):
+    """``(dq, dk, dg)``; ``out``, ``[tokens, key heads * K]`` row views sharing one row stride, takes dq and dk."""
     batch, length, key_heads, K = q.shape
     value_heads, V = v.shape[2:]
-    dq, dk = torch.empty_like(q), torch.empty_like(k)
+    dq, dk = (torch.empty_like(q), torch.empty_like(k)) if out is None else out
+    out_stride = key_heads * K if out is None else dq.stride(0)
     # Room for the narrowest block the autotuner may pick; the unused partials stay zero.
     dg = torch.zeros(triton.cdiv(K, 32), batch, length, value_heads, device=g.device, dtype=torch.float32)
 
@@ -293,7 +296,7 @@ def _grouped_dqkwg(q, k, v, do, h, dh, g, scale, cu_seqlens, chunks, chunk_indic
         return (triton.cdiv(K, meta["BK"]) * row_chunks, batch * key_heads)
 
     _grouped_bwd_dqkwg_kernel[grid](
-        q, k, v, g, h, do, dh, dq, dk, dg, cu_seqlens, chunk_indices, scale, batch, length,
+        q, k, v, g, h, do, dh, dq, dk, dg, cu_seqlens, chunk_indices, scale, out_stride, batch, length,
         H=key_heads, HV=value_heads, K=K, V=V, BT=_CHUNK, BV=min(triton.next_power_of_2(V), 64),
     )  # fmt: skip
     return dq, dk, dg.sum(0)
@@ -342,8 +345,9 @@ def grouped_scan_forward(q, k, v, g, scale, initial_state, output_final_state, c
     return o.to(q.dtype), final_state, (g, layout)
 
 
-def grouped_scan_backward(q, k, v, scale, initial_state, cu_seqlens, context, do, dht):
-    """``(dq, dk, dv, dg, dh0)`` for the raw gate, from :func:`grouped_scan_forward`'s context."""
+def grouped_scan_backward(q, k, v, scale, initial_state, cu_seqlens, context, do, dht, dqk_out=None):
+    """``(dq, dk, dv, dg, dh0)`` for the raw gate, from :func:`grouped_scan_forward`'s context; ``dqk_out``, two
+    ``[tokens, key heads * K]`` row views of one buffer, takes dq and dk in place of their own tensors."""
     g, layout = context
     sequences, _, chunk_offsets, chunk_indices = layout
     K, V, key_heads, value_heads = q.shape[-1], v.shape[-1], q.shape[2], v.shape[2]
@@ -358,7 +362,7 @@ def grouped_scan_backward(q, k, v, scale, initial_state, cu_seqlens, context, do
         H=key_heads, HV=value_heads, K=K, V=V, BT=_CHUNK,
     )  # fmt: skip
     bounds = {"state_v_first": True, "cu_seqlens": cu_seqlens, "chunk_size": _CHUNK, "chunk_indices": chunk_indices}
-    dq, dk, dg = _grouped_dqkwg(q, k, v, do, h, dh, g, scale, cu_seqlens, layout[1], chunk_indices)
+    dq, dk, dg = _grouped_dqkwg(q, k, v, do, h, dh, g, scale, cu_seqlens, layout[1], chunk_indices, dqk_out)
     dv = chunk_bwd_dv(q, k, do, dh, g=g, scale=scale, **bounds)
     dg = chunk_local_cumsum(dg, chunk_size=_CHUNK, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     return dq, dk, dv, dg, dh0

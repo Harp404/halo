@@ -285,8 +285,10 @@ class _MambaMixer(torch.autograd.Function):
             partials.stride(0), inner, group_size, head_dim, ROWS=_ROWS_PER_PROGRAM,
             HEADS_PER_GROUP=group_size // head_dim, HEAD_DIM=head_dim,
         )  # fmt: skip
-        dq, dk, dv, dg, _ = grouped_scan_backward(
-            q, k, v_scan, 1.0, None, ctx.cu_seqlens, (g_scan, ctx.layout), do.view(v_scan.shape), None
+        # dk and dq straight into B's and C's columns of the conv's gradient.
+        dqk_out = (dconv[:, inner + groups * state :], dconv[:, inner : inner + groups * state])
+        _, _, dv, dg, _ = grouped_scan_backward(
+            q, k, v_scan, 1.0, None, ctx.cu_seqlens, (g_scan, ctx.layout), do.view(v_scan.shape), None, dqk_out
         )
         _value_and_time_step_bwd_kernel[(blocks, triton.cdiv(heads, _HEADS_PER_PROGRAM))](
             dv, rows, dconv, raw_rows, dproject_rows[:, inner + conv_dim :], dt_bias, A_log, dt, dg.reshape(dt.shape),
@@ -294,8 +296,6 @@ class _MambaMixer(torch.autograd.Function):
             partials.stride(0), heads, head_dim, float(ctx.dt_limit[0]), float(ctx.dt_limit[1]),
             ROWS=_ROWS_PER_PROGRAM, HEADS=_HEADS_PER_PROGRAM, HEAD_DIM=triton.next_power_of_2(head_dim),
         )  # fmt: skip
-        dconv[:, inner : inner + groups * state] = dk.reshape(tokens, groups * state)
-        dconv[:, inner + groups * state :] = dq.reshape(tokens, groups * state)
         if mask is not None:
             dconv.mul_(mask.reshape(tokens, 1).to(dconv.dtype))
         batch, length = projected.shape[:2]

@@ -448,7 +448,7 @@ def test_every_grouped_dqkwg_config_equals_the_torch_form(device: torch.device, 
     autotuner = grouped_ssd_scan._grouped_bwd_dqkwg_kernel.fn
     grouped, configs = grouped_ssd_scan._grouped_dqkwg, autotuner.configs
 
-    def torch_form(q, k, v, do, h, dh, g, scale, cu_seqlens, _chunks, chunk_indices):
+    def torch_form(q, k, v, do, h, dh, g, scale, cu_seqlens, _chunks, chunk_indices, _out):
         dq, dk, _, dg = chunk_bwd_dqkwg_torch(
             q, k, v, do, h, dh, g=g, scale=scale, state_v_first=True, cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
