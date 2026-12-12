@@ -39,10 +39,10 @@ def _map_rows(dataset, tokenizer, truncate):
 @pytest.mark.parametrize("split_special_tokens", [False, True])
 @pytest.mark.parametrize("gigatoken", [False, True])
 def test_worker_threads_write_the_batched_maps_rows(truncate, split_special_tokens, gigatoken, monkeypatch, tmp_path):
-    """Under gigatoken, in-process batches smaller than the data, so rows are assembled across several calls."""
     if gigatoken:
         pytest.importorskip("gigatoken")
-        monkeypatch.setattr(threaded_text_encoding, "BULK_BATCH_ROWS", 1000)
+        # A worker per CPU leaves each a 700-row part: smaller batches give every worker several.
+        monkeypatch.setattr(threaded_text_encoding, "BATCH_ROWS", 300)
     monkeypatch.setenv("HALO_GIGATOKEN_HF_ENCODE", str(int(gigatoken)))
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)

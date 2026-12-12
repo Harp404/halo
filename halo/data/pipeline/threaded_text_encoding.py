@@ -1,6 +1,6 @@
-"""Raw-text tokenization on Rust threads, the encode of one batch overlapping the Arrow write of the batch before it:
-gigatoken's encoder in this process where it reproduces the tokenizer, its rows assembled in Arrow, else the fast
-tokenizer's in worker processes of a few threads each, each worker's rows kept in a cache file of its own."""
+"""Raw-text tokenization in forked worker processes, the encode of one batch overlapping the Arrow write of the batch
+before it, each worker's rows kept in a cache file of its own: gigatoken's encoder on one worker per CPU, its rows
+assembled from flat ids, where it reproduces the tokenizer, else the fast tokenizer's on a few threads per worker."""
 
 import concurrent.futures
 import contextlib
@@ -33,8 +33,6 @@ logger = logging.getLogger(__name__)
 THREADS_PER_WORKER = 2
 # Documents per encode call and per written batch, the size ``datasets`` maps a batch at.
 BATCH_ROWS = 1000
-# Documents per call of gigatoken's encoder, which spreads one call over every thread of this process.
-BULK_BATCH_ROWS = 16_000
 # The columns and widths the batched map writes for these rows.
 TEXT_ROW_FEATURES = Features({"input_ids": List(Value("int32")), "attention_mask": List(Value("int8"))})
 
@@ -153,36 +151,32 @@ def _write_part(path: str, begins: list[int], encode_batch: Callable[[int], pa.T
 
 
 def _encode_part(part: int, path: str) -> int:
-    """Rows ``bounds[part]:bounds[part + 1]`` of the forked job, written to ``path``; returns how many."""
+    """Rows ``bounds[part]:bounds[part + 1]`` of the forked job, written to ``path``; returns how many. gigatoken runs
+    its sequential encode here, as in any forked child."""
     job = _forked_job
-    process = build_text_batch_processor(
-        job.tokenizer,
-        job.max_length,
-        text_field=job.text_field,
-        append_eos=job.append_eos,
-        truncate=job.truncate,
-        encode=_build_backend_encode(job.tokenizer),
-    )
     texts = job.dataset.data.column(job.text_field)
     start, stop = job.bounds[part], job.bounds[part + 1]
-    schema = TEXT_ROW_FEATURES.arrow_schema
+    if job.encode is not None:
 
-    def encode_batch(begin: int) -> pa.Table:
-        rows = process({job.text_field: texts.slice(begin, min(BATCH_ROWS, stop - begin)).to_pylist()})
-        return pa.Table.from_pydict(rows, schema=schema)
+        def encode_batch(begin: int) -> pa.Table:
+            return _bulk_rows(job, texts.slice(begin, min(BATCH_ROWS, stop - begin)).combine_chunks())
+
+    else:
+        process = build_text_batch_processor(
+            job.tokenizer,
+            job.max_length,
+            text_field=job.text_field,
+            append_eos=job.append_eos,
+            truncate=job.truncate,
+            encode=_build_backend_encode(job.tokenizer),
+        )
+        schema = TEXT_ROW_FEATURES.arrow_schema
+
+        def encode_batch(begin: int) -> pa.Table:
+            rows = process({job.text_field: texts.slice(begin, min(BATCH_ROWS, stop - begin)).to_pylist()})
+            return pa.Table.from_pydict(rows, schema=schema)
 
     return _write_part(path, list(range(start, stop, BATCH_ROWS)), encode_batch)
-
-
-def _encode_bulk(job: _EncodeJob, path: str) -> int:
-    """Every row of ``job`` through gigatoken's encoder in this process, written to ``path``; returns how many. Not in a
-    forked worker, where gigatoken encodes on the calling thread alone."""
-    texts = job.dataset.data.column(job.text_field)
-
-    def encode_batch(begin: int) -> pa.Table:
-        return _bulk_rows(job, texts.slice(begin, BULK_BATCH_ROWS).combine_chunks())
-
-    return _write_part(path, list(range(0, len(texts), BULK_BATCH_ROWS)), encode_batch)
 
 
 def _part_file_name(cache_file_name: str, part: int, parts: int) -> str:
@@ -212,13 +206,10 @@ def _encode_into(job: _EncodeJob, cache_file_name: str, workers: int, threads: i
     staged = [f"{name}.staging" for name in names]
     _forked_job = job
     try:
-        if job.encode is not None:
-            written = [_encode_bulk(job, staged[0])]
-        else:
-            with concurrent.futures.ProcessPoolExecutor(
-                workers, mp_context=multiprocessing.get_context("fork"), initializer=_start_worker, initargs=(threads,)
-            ) as pool:
-                written = list(pool.map(_encode_part, range(workers), staged))
+        with concurrent.futures.ProcessPoolExecutor(
+            workers, mp_context=multiprocessing.get_context("fork"), initializer=_start_worker, initargs=(threads,)
+        ) as pool:
+            written = list(pool.map(_encode_part, range(workers), staged))
         expected = [job.bounds[part + 1] - job.bounds[part] for part in range(workers)]
         if written != expected:
             raise RuntimeError(f"Tokenizing wrote {written} rows per part where the input holds {expected}.")
@@ -269,7 +260,9 @@ def coordinated_encode_text(
         if names is None:
             cpus = num_proc or 1
             bulk = find_bulk_encoder(tokenizer)
-            workers = 1 if bulk is not None else max(1, min(cpus // THREADS_PER_WORKER, -(-num_rows // BATCH_ROWS)))
+            # gigatoken's forked encode is single-threaded, so it takes a worker per CPU.
+            per_worker = 1 if bulk is not None else THREADS_PER_WORKER
+            workers = max(1, min(cpus // per_worker, -(-num_rows // BATCH_ROWS)))
             bounds = _bounds_by_text_bytes(dataset.data.column(text_field), workers)
             job = _EncodeJob(dataset, tokenizer, max_length, text_field, append_eos, truncate, bounds, bulk)
             names = _encode_into(job, cache_file_name, workers, max(1, cpus // workers))
