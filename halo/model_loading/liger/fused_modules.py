@@ -13,9 +13,11 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.rms_norm import rms_norm
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -88,6 +90,38 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
 
+def triton_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Halo's kernel for a weighted norm on CUDA, the native gemma-mode forward elsewhere; both compute in fp32 and
+    return the activations' dtype."""
+    if hidden_states.is_cuda and getattr(self, "with_scale", True):
+        return rms_norm(hidden_states, self.weight, _norm_epsilon(self))
+    return native_rms_norm_forward(self, hidden_states)
+
+
+def warm_triton_rms_norms(model: nn.Module) -> None:
+    """Compile the Triton RMSNorm each way for every CUDA width and dtype pair ``model``'s norms run. Rank-local."""
+    shapes = {
+        (module.weight.device, module.weight.dtype, module.weight.shape[-1])
+        for module in model.modules()
+        if getattr(type(module), "forward", None) is triton_rms_norm_forward and module.weight.is_cuda
+    }
+    for device, dtype, width in shapes:
+        x = torch.randn(2, width, device=device, dtype=dtype, requires_grad=True)
+        weight = torch.ones(width, device=device, dtype=dtype, requires_grad=True)
+        rms_norm(x, weight, 1e-6).sum().backward()
+    if shapes:
+        torch.cuda.synchronize()
+
+
+def _triton_rms_norm_class(original: type) -> type:
+    class _TritonRMSNorm(original):
+        native_rms_casting_mode = "gemma"
+        forward = triton_rms_norm_forward
+
+    register_kernel_warmup(warm_triton_rms_norms)
+    return _rebrand(_TritonRMSNorm, original, "rms_norm")
+
+
 def _native_rms_norm_class(original: type, *, casting_mode: str) -> type:
     class _NativeRMSNorm(original):
         native_rms_casting_mode = casting_mode
@@ -121,6 +155,8 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
+    if spec.rms_norm_kernel == "triton":
+        return _triton_rms_norm_class(original)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
 
 

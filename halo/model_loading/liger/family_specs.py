@@ -12,7 +12,7 @@ _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "ge
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
-_RmsNormKernel = Literal["liger", "native"]
+_RmsNormKernel = Literal["liger", "native", "triton"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
 
 
@@ -32,7 +32,8 @@ class LigerFamilySpec:
     rms_norm_casting_mode: str = "llama"
     rms_norm_offset: float = 0.0
     # "liger" swaps in LigerRMSNorm; "native" torch's fused `F.rms_norm` under the same mode (offset 0 only), which
-    # also serves weightless norms and is several times cheaper to launch and run.
+    # also serves weightless norms and is several times cheaper to launch and run; "triton" Halo's kernel
+    # (`halo/kernels/rms_norm.py`) for a weighted norm on CUDA, the native one elsewhere (offset 0, gemma mode only).
     rms_norm_kernel: _RmsNormKernel = "liger"
     # Gated norm classes: `norm(x) * weight * act(gate)` over the last dim, served by `fla`'s fused kernel
     # under the same `rms_norm` flag. A grouped gated norm is a different function and must not be listed.
@@ -91,10 +92,15 @@ class LigerFamilySpec:
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_kernel={self.rms_norm_kernel!r}; "
                 f"expected one of {_RMS_NORM_KERNELS}"
             )
-        if self.rms_norm_kernel == "native" and self.rms_norm_offset:
+        if self.rms_norm_kernel != "liger" and self.rms_norm_offset:
             raise ValueError(
-                f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
-                f"{self.rms_norm_offset}; the native kernel implements offset 0 only"
+                f"LigerFamilySpec for {self.model_types} pairs the {self.rms_norm_kernel} RMSNorm with offset "
+                f"{self.rms_norm_offset}; that kernel implements offset 0 only"
+            )
+        if self.rms_norm_kernel == "triton" and self.rms_norm_casting_mode != "gemma":
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} pairs the triton RMSNorm with casting mode "
+                f"{self.rms_norm_casting_mode!r}; it multiplies the weight in fp32, as gemma mode does"
             )
         if self.upstream_off and not self.delegates_to_upstream:
             raise ValueError(f"LigerFamilySpec for {self.model_types} withholds upstream flags but does not delegate")
@@ -189,7 +195,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         modeling_module="transformers.models.nemotron_h.modeling_nemotron_h",
         rms_norm=("NemotronHRMSNorm",),
         rms_norm_casting_mode="gemma",
-        rms_norm_kernel="native",
+        rms_norm_kernel="triton",
         causal_lm=("NemotronHForCausalLM",),
         fp32_logits=True,
         flce_default=True,

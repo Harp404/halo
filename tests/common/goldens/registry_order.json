@@ -504,7 +504,7 @@
    ],
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "native",
+   "rms_norm_kernel": "triton",
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
