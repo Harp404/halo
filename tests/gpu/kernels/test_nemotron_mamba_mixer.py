@@ -51,6 +51,8 @@ _IN_PROJ_SCALE = 50.0
 _ISOLATED = 2e-2
 _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
+# fp32 on CUDA against the CPU: causal-conv1d's kernel and the Triton gated norm against their eager forms.
+_NARROW_DEVICES = 1e-3
 # fla's bf16 operands against upstream's fp32 scan, output and every gradient; measured at most 4.3e-3.
 _FLA_SCAN = 1e-2
 # The gate's gradient summed over key blocks in another order (measured 1.5e-7).
@@ -533,9 +535,10 @@ def test_a_narrow_mixer_takes_the_torch_scan(device: torch.device) -> None:
         model(leaf).square().mean().backward()
         results.append((leaf.grad.cpu(), {n: p.grad.cpu() for n, p in model.named_parameters() if p.grad is not None}))
     (cpu_input, cpu_params), (gpu_input, gpu_params) = results
-    assert fro_rel_err(gpu_input, cpu_input) <= _FP32_SCAN
-    for name, want in cpu_params.items():
-        assert fro_rel_err(gpu_params[name], want) <= _FP32_SCAN, name
+    errors = {"input": fro_rel_err(gpu_input, cpu_input)}
+    errors |= {name: fro_rel_err(gpu_params[name], want) for name, want in cpu_params.items()}
+    log(f"  narrow mixer, CUDA against CPU: worst {max(errors.values()):.1e} ({max(errors, key=errors.get)})")
+    assert max(errors.values()) <= _NARROW_DEVICES, errors
 
 
 def test_the_relu_squared_kernel_equals_the_modelings(device: torch.device) -> None:
