@@ -62,6 +62,8 @@ def test_every_path_left_to_peft_is_peft_bit_for_bit() -> None:
         "dora": (_model(torch.bfloat16, use_dora=True), {}),
         "mixed_batch": (_model(torch.bfloat16), {"adapter_names": ["default", "__base__"]}),
     }
+    # PEFT takes a mixed batch only in eval mode.
+    cases["mixed_batch"][0].eval()
     disabled, merged = _model(torch.bfloat16), _model(torch.bfloat16)
     disabled.base_model.disable_adapter_layers()
     merged.base_model.merge_adapter()
