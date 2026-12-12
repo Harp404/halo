@@ -315,9 +315,9 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
 
 
 def _takes_fused_scan(mixer, hidden_states, cache) -> bool:
-    """A training row on CUDA with ``causal-conv1d`` and the SiLU conv, whose norm groups hold whole heads of a
-    power-of-two size, and whose heads and states are at least the 16 wide a tensor-core dot takes, as the fused
-    kernels read them; a cache's carried state takes upstream's forward and the scan patch."""
+    """A training row on CUDA with ``causal-conv1d`` for the conv's backward and the SiLU conv, whose norm groups hold
+    whole heads of a power-of-two size, and whose heads and states are at least the 16 wide a tensor-core dot takes,
+    as the fused kernels read them; a cache's carried state takes upstream's forward and the scan patch."""
     group_size, head_dim = mixer.norm.group_size, mixer.head_dim
     return (
         cache is None
@@ -347,10 +347,10 @@ def _replay_slot(mixer, hidden_states) -> tuple[dict | None, bool]:
         ledger.release(slot.get("bytes", 0))
         return (slot, True) if "projected" in slot else (None, False)
     tokens = hidden_states.numel() // hidden_states.shape[-1]
-    # Both projections' outputs, the conv's, the scan's and the norm's, v and the copied B and C at the activations'
-    # width; dt, the gate and its chunk sums in fp32.
-    features = mixer.in_proj.out_features + 3 * mixer.intermediate_size + mixer.out_proj.out_features
-    features += 2 * mixer.n_groups * mixer.ssm_state_size + mixer.conv_dim
+    # Both projections' outputs, the conv's value channels, B and C, the scan's and the norm's outputs and v at the
+    # activations' width; dt, the gate and its chunk sums in fp32.
+    features = mixer.in_proj.out_features + 4 * mixer.intermediate_size + mixer.out_proj.out_features
+    features += 2 * mixer.n_groups * mixer.ssm_state_size
     nbytes = tokens * (features * hidden_states.element_size() + 3 * mixer.num_heads * 4)
     if not ledger.admits(hidden_states.device, nbytes):
         return None, False

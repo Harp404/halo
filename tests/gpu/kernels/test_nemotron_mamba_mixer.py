@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel and fla's scan, whose packed path and
+"""Nemotron-H's Mamba block at the release's shape on Halo's conv kernels and fla's scan, whose packed path and
 recompute only run here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals
-upstream's, fla's scan equals it to bf16 operands, the grouped scan equals fla's on per-head copies, the gated norm and
-SSD kernels equal their eager forms, and the recompute stays under its per-token memory bar."""
+upstream's, fla's scan equals it to bf16 operands, the grouped scan equals fla's on per-head copies, the conv, gated
+norm and SSD kernels equal their eager forms, and the recompute stays under its per-token memory bar."""
 
 import copy
 import functools
@@ -11,7 +11,9 @@ import sys
 import time
 
 import torch
+import torch.nn.functional as F
 import triton
+from causal_conv1d import causal_conv1d_fn
 from fla.ops.simple_gla import chunk_simple_gla
 from peft import LoraConfig, inject_adapter_in_model
 from torch.utils.checkpoint import checkpoint
@@ -26,6 +28,7 @@ from halo.kernels.gated_delta_backward import (
     uses_torch_gated_backward,
 )
 from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
+from halo.kernels.mamba_conv import conv_forward
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -105,17 +108,62 @@ def _spans(lengths: tuple[int, ...]) -> list[tuple[int, int]]:
 
 
 def test_the_conv_kernel_runs(device: torch.device) -> None:
-    """The stack's proof of what it measured: a forward and backward launch causal-conv1d's kernels, inside the fused
-    mixer, and no cuDNN convolution."""
+    """The stack's proof of what it measured: inside the fused mixer the forward launches Halo's conv kernel and the
+    backward causal-conv1d's, and no cuDNN convolution runs."""
     block = _block(device)
     hidden = _hidden(2048, device).requires_grad_(True)
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
         block(hidden).float().pow(2).sum().backward()
         torch.cuda.synchronize(device)
     kernels = {event.key for event in profile.key_averages()}
-    assert any("causal_conv1d" in name and "fwd" in name for name in kernels), sorted(kernels)
+    assert "_conv_fwd_kernel" in kernels, sorted(kernels)
+    assert not any("causal_conv1d" in name and "fwd" in name for name in kernels), sorted(kernels)
     assert any("causal_conv1d" in name and "bwd" in name for name in kernels), sorted(kernels)
     assert not any("cudnn" in name.lower() or "convolution" in name.lower() for name in kernels), sorted(kernels)
+
+
+def _conv_reference(x, weight, bias, seq_idx, mask, length):
+    """The causal depthwise conv with SiLU in eager ops, each tap zeroed where it reaches past its row's start or
+    into an earlier document, the output times the padding mask."""
+    width, positions = weight.shape[1], torch.arange(x.shape[0], device=x.device) % length
+    pre = bias.expand_as(x)
+    for tap in range(width):
+        back = width - 1 - tap
+        shifted = F.pad(x, (0, 0, back, 0))[: x.shape[0]]
+        valid = positions >= back
+        if seq_idx is not None:
+            valid = valid & (F.pad(seq_idx, (back, 0), value=-1)[: x.shape[0]] == seq_idx)
+        pre = pre + torch.where(valid[:, None], shifted, 0) * weight[:, tap]
+    return F.silu(pre) * mask[:, None]
+
+
+def test_the_conv_kernel_is_no_less_accurate_than_causal_conv1d(device: torch.device, packed: bool) -> None:
+    """Against the conv in fp64, the kernel's value, B and C on bf16 inputs err no more than causal-conv1d's own
+    forward does, over two batch rows with padding, or packed documents."""
+    inner, group_width, width, batch, length = 256, 128, 4, 1 if packed else 2, 1536
+    channels, tokens = inner + 2 * group_width, batch * length
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+
+    def draw(*shape, scale=1.0):
+        return (scale * torch.randn(*shape, generator=generator, device=device)).double()
+
+    x, weight, bias = draw(tokens, channels), draw(channels, width, scale=0.5), draw(channels)
+    mask = torch.ones(tokens, device=device, dtype=torch.float64)
+    seq_idx = None
+    if packed:
+        seq_idx = _seq_idx((700, 500, 336), device).reshape(-1)
+    else:
+        mask[length - 100 : length] = 0
+    expected = _conv_reference(x, weight, bias, seq_idx, mask, length)
+    low = [tensor.bfloat16() for tensor in (x, weight, bias)]
+    ours = torch.cat(conv_forward(*low, seq_idx, mask.bfloat16(), length, inner, group_width), dim=1)
+    rows = low[0].view(batch, length, channels).transpose(1, 2)
+    documents = None if seq_idx is None else seq_idx.view(batch, length)
+    theirs = causal_conv1d_fn(rows, low[1], low[2], seq_idx=documents, activation="silu").transpose(1, 2)
+    theirs = theirs.reshape(tokens, channels) * mask.bfloat16()[:, None]
+    error, bar = fro_rel_err(ours.double(), expected), fro_rel_err(theirs.double(), expected)
+    log(f"  conv (packed={packed}): ours {error:.2e}, causal-conv1d {bar:.2e}")
+    assert error <= 1.05 * bar + 1e-7, f"{error:.3e} against causal-conv1d's {bar:.3e}"
 
 
 def test_a_document_equals_itself_alone(device: torch.device, lengths: tuple[int, ...]) -> None:
@@ -580,6 +628,12 @@ def run(ctx):
         lambda: test_the_load_warmup_leaves_no_kernel_to_compile(device),
     )
     record_check(checks, "the_conv_kernel_runs", lambda: test_the_conv_kernel_runs(device))
+    for packed in (False, True):
+        record_check(
+            checks,
+            f"the_conv_kernel_is_no_less_accurate_than_causal_conv1d[packed={packed}]",
+            functools.partial(test_the_conv_kernel_is_no_less_accurate_than_causal_conv1d, device, packed),
+        )
     for name, lengths in _DOCUMENTS.items():
         record_check(
             checks,

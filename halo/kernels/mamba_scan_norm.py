@@ -13,6 +13,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
 from halo.kernels.grouped_ssd_scan import grouped_scan_backward, grouped_scan_forward
+from halo.kernels.mamba_conv import conv_forward
 from halo.kernels.mamba_ssd import scaled_value
 
 # Rows one backward program takes: its share of the norm weight's and D's gradients is one fp32 row of partial sums.
@@ -209,7 +210,7 @@ class _MambaMixer(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx, projected, conv_weight, conv_bias, dt_bias, A_log, D, weight, seq_idx, mask, shape, dt_limit,
-        group_size, eps, cu_seqlens, cu_seqlens_cpu, conv_fns, replay,
+        group_size, eps, cu_seqlens, cu_seqlens_cpu, conv_bwd, replay,
     ):  # fmt: skip
         heads, head_dim, groups, state = shape
         batch, length = projected.shape[:2]
@@ -219,26 +220,24 @@ class _MambaMixer(torch.autograd.Function):
         tokens = project_rows.shape[0]
         gate_rows = project_rows[:, :inner]
         raw_rows = project_rows[:, inner + conv_dim :]
-        conv_in = projected[..., inner : inner + conv_dim].transpose(1, 2)
         if "y" in replay:
             rows = replay.pop("conv")
             dt, q, k, v_scan, g_scan, layout = replay.pop("scan")
             context = (g_scan, layout)
             o, rstd, y = replay.pop("o"), replay.pop("rstd"), replay.pop("y")
         else:
-            conv = conv_fns[0](conv_in, conv_weight, conv_bias, seq_idx, None, None, True).transpose(1, 2)
-            if mask is not None:
-                conv = (conv * mask[:, :, None]).to(conv.dtype)
-            rows = _flat(conv)
+            rows, B, C = conv_forward(
+                project_rows[:, inner : inner + conv_dim], conv_weight, conv_bias, seq_idx, mask, length, inner,
+                groups * state,
+            )  # fmt: skip
             dt = torch.empty(batch, length, heads, device=projected.device, dtype=torch.float32)
             g = torch.empty_like(dt)
             _time_step_fwd_kernel[(tokens,)](
                 raw_rows, dt_bias, A_log, dt, g, raw_rows.stride(0), heads, float(dt_limit[0]), float(dt_limit[1]),
                 HEADS=triton.next_power_of_2(heads),
             )  # fmt: skip
-            x = rows[:, :inner].view(batch, length, heads, head_dim)
-            B = rows[:, inner : inner + groups * state].reshape(batch, length, groups, state).contiguous()
-            C = rows[:, inner + groups * state :].reshape(batch, length, groups, state).contiguous()
+            x = rows.view(batch, length, heads, head_dim)
+            B, C = B.view(batch, length, groups, state), C.view(batch, length, groups, state)
             v = scaled_value(x, dt, B.dtype)
             flat = (lambda tensor: tensor.flatten(0, 1)[None]) if cu_seqlens is not None else (lambda tensor: tensor)
             q, k, v_scan, g_scan = flat(C), flat(B), flat(v), flat(g)
@@ -256,7 +255,7 @@ class _MambaMixer(torch.autograd.Function):
             seq_idx, mask,
         )  # fmt: skip
         ctx.layout, ctx.shape, ctx.group_size, ctx.cu_seqlens = context[1], shape, group_size, cu_seqlens
-        ctx.dt_limit, ctx.conv_bwd = dt_limit, conv_fns[1]
+        ctx.dt_limit, ctx.conv_bwd = dt_limit, conv_bwd
         return y.view(batch, length, inner)
 
     @staticmethod
@@ -387,13 +386,9 @@ def mamba_mixer(
             f"and heads of {head_dim}."
         )
     # Optional native extension, absent unless the image installs causal-conv1d.
-    from causal_conv1d.cpp_functions import (  # noqa: PLC0415
-        causal_conv1d_bwd_function,
-        causal_conv1d_fwd_function,
-    )
+    from causal_conv1d.cpp_functions import causal_conv1d_bwd_function  # noqa: PLC0415
 
     return _MambaMixer.apply(
         projected, conv_weight, conv_bias, dt_bias, A_log, D, weight, seq_idx, mask, shape, dt_limit, group_size, eps,
-        cu_seqlens, cu_seqlens_cpu, (causal_conv1d_fwd_function, causal_conv1d_bwd_function),
-        {} if replay is None else replay,
+        cu_seqlens, cu_seqlens_cpu, causal_conv1d_bwd_function, {} if replay is None else replay,
     )  # fmt: skip
