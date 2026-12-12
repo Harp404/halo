@@ -88,6 +88,8 @@ def test_a_failing_worker_fails_the_operation(monkeypatch):
 
 
 def test_a_complete_part_set_is_reused_and_an_incomplete_one_recomputed(monkeypatch, tmp_path):
+    """On the forked workers' path, the one that writes several parts."""
+    monkeypatch.setenv("HALO_GIGATOKEN_HF_ENCODE", "0")
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     dataset = Dataset.from_dict({"text": [f"document {i}" for i in range(3000)]})
