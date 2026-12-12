@@ -274,8 +274,9 @@ def _document_chunk_scan(
     seq_idx=None,
     **_kwargs,
 ):
-    """fla's kernels on CUDA, whose chunking leaves ``chunk_size`` unread as the result does not depend on it; the torch
-    scan elsewhere. Autocast off, as it would run the state contractions of the fp32 torch body in bf16."""
+    """fla's kernels on CUDA for heads and states at least 16 wide, as their tensor-core dots take, whose chunking
+    leaves ``chunk_size`` unread as the result does not depend on it; the torch scan elsewhere. Autocast off, as it
+    would run the state contractions of the fp32 torch body in bf16."""
     scan_arguments = {"D": D, "dt_bias": dt_bias, "dt_softplus": dt_softplus, "dt_limit": dt_limit}
     with torch.autocast(hidden_states.device.type, enabled=False):
         layout = None if seq_idx is None else _row_layout(seq_idx)
@@ -286,7 +287,7 @@ def _document_chunk_scan(
                 "A row holding several documents has no one state to carry through a cache; seq_idx marks "
                 "training rows, which take none."
             )
-        if hidden_states.is_cuda:
+        if hidden_states.is_cuda and min(hidden_states.shape[-1], B.shape[-1]) >= 16:
             output, final_state = _fla_chunk_scan(
                 hidden_states,
                 dt,

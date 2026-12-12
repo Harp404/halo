@@ -4,6 +4,7 @@ recompute only run here: documents equal themselves alone, each GC mode equals n
 upstream's, fla's scan equals it to bf16 operands, the grouped scan equals fla's on per-head copies, the gated norm and
 SSD kernels equal their eager forms, and the recompute stays under its per-token memory bar."""
 
+import copy
 import functools
 import statistics
 import sys
@@ -31,6 +32,7 @@ from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
+from tests.common.nemotron_h import tiny_lightning_config
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 from tests.common.rank_log import log
 
@@ -512,6 +514,30 @@ def test_the_load_warmup_leaves_no_kernel_to_compile(device: torch.device) -> No
     assert _compiled_triton_variants() == warmed
 
 
+def test_a_narrow_mixer_takes_the_torch_scan(device: torch.device) -> None:
+    """Heads and states under the 16 a tensor-core dot takes, as the test roster's tiny Nemotron-H has: the block trains
+    on CUDA through the torch scan, as on the CPU, instead of raising in a kernel."""
+    config = NemotronHConfig(**tiny_lightning_config())
+    config._attn_implementation = "sdpa"
+    layer = next(i for i, kind in enumerate(config.layers_block_type) if kind == "mamba")
+    torch.manual_seed(_SEED)
+    block = nemotron_modeling.NemotronHBlock(config, layer_idx=layer).float()
+    assert min(block.mixer.head_dim, block.mixer.ssm_state_size) < 16, "premise: a mixer narrower than a dot"
+    hidden = torch.randn(1, 256, config.hidden_size)
+    results = []
+    # The image's TF32 default would round the CUDA side's matmuls; this compares the scan path, so fp32 throughout.
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+    for where in ("cpu", device):
+        model = copy.deepcopy(block).to(where)
+        leaf = hidden.to(where).requires_grad_(True)
+        model(leaf).square().mean().backward()
+        results.append((leaf.grad.cpu(), {n: p.grad.cpu() for n, p in model.named_parameters() if p.grad is not None}))
+    (cpu_input, cpu_params), (gpu_input, gpu_params) = results
+    assert fro_rel_err(gpu_input, cpu_input) <= _FP32_SCAN
+    for name, want in cpu_params.items():
+        assert fro_rel_err(gpu_params[name], want) <= _FP32_SCAN, name
+
+
 def test_the_relu_squared_kernel_equals_the_modelings(device: torch.device) -> None:
     """The patched relu2, bit for bit upstream's ``ReLUSquaredActivation`` forward and backward: zeros, negatives, NaN,
     a partial last block and an empty input, in bf16 and fp32."""
@@ -600,6 +626,9 @@ def run(ctx):
         checks,
         "the_relu_squared_kernel_equals_the_modelings",
         lambda: test_the_relu_squared_kernel_equals_the_modelings(device),
+    )
+    record_check(
+        checks, "a_narrow_mixer_takes_the_torch_scan", lambda: test_a_narrow_mixer_takes_the_torch_scan(device)
     )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):
