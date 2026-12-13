@@ -42,7 +42,9 @@ _MAX_PADDED_AREA = 1.25
 FLA_SCAN_INPUT_DTYPE = torch.bfloat16
 # Device share up to which a checkpoint's first pass keeps a Mamba layer's projections, scan and norm outputs for its
 # recompute to replay, counted on the step's measured peak; past it the recompute computes them again. EP's dropless
-# routing needs the headroom.
+# routing needs the headroom. The share is net of the memory outside the allocator and scaled by the allocated-to-reserved
+# ratio, as the checkpointing plan's budget is: at Lightning's 8,192 x 6 on 8 H200s the base reserved 122.9 GiB for
+# 93.4 allocated, so a budget on allocated bytes alone reserved past the device.
 REPLAY_BUDGET_FRACTION = 0.75
 # Tokens of a warm-up row: the fused scan's autotuner keys on no length, so what it picks here serves every row.
 WARM_TOKENS = 4096
@@ -104,14 +106,15 @@ _row_layout = TensorMemo(_resolve_row_layout)
 
 class _ReplayLedger:
     """Per device, the replay bytes the first passes hold now and at most, and whether a recompute has run: the
-    allocator's peak only measures a training step once one has. The peak is read once per step, when the step's first
-    layer asks with nothing held, as reading it builds the allocator's whole statistics."""
+    allocator's peak only measures a training step once one has. The peak and the budget are read once per step, when
+    the step's first layer asks with nothing held, as reading them builds the allocator's whole statistics."""
 
     def __init__(self):
         self.held = 0
         self.most_held = 0
         self.recomputed = False
         self.peak_without_replay = 0
+        self.budget = 0
 
     def admits(self, device: torch.device, nbytes: int) -> bool:
         """Whether ``nbytes`` more stay within the budget on top of the step's peak without replay, which the
@@ -119,9 +122,13 @@ class _ReplayLedger:
         if not self.recomputed:
             return False
         if self.held == 0:
-            self.peak_without_replay = torch.cuda.max_memory_allocated(device) - self.most_held
-        budget = REPLAY_BUDGET_FRACTION * torch.cuda.get_device_properties(device).total_memory
-        return self.peak_without_replay + self.held + nbytes <= budget
+            peak = torch.cuda.max_memory_allocated(device)
+            self.peak_without_replay = peak - self.most_held
+            free, total = torch.cuda.mem_get_info(device)
+            outside = total - free - torch.cuda.memory_reserved(device)
+            share = REPLAY_BUDGET_FRACTION * total - outside
+            self.budget = share * peak / max(torch.cuda.max_memory_reserved(device), peak, 1)
+        return self.peak_without_replay + self.held + nbytes <= self.budget
 
     def keep(self, nbytes: int) -> None:
         self.held += nbytes
