@@ -27,6 +27,7 @@ from halo.kernels.relu_squared import relu_squared
 from halo.kernels.router_logits import WARM_TOKEN_COUNTS, router_logits
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.gradient_checkpointing_plan import register_planned_by_default
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -632,6 +633,9 @@ def apply_nemotron_h_patches() -> None:
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_nemotron_h_kernels)
+    # Its Mamba layers keep their first pass for the recompute, so a layer left unchecked costs far less than the
+    # largest one: on 8 H200s at 8,192 tokens the plan ran Lightning 6.0% faster than full checkpointing.
+    register_planned_by_default(nemotron_modeling.NemotronHBlock)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan onto fla's kernels on CUDA and per group and document elsewhere, its "

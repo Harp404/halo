@@ -37,6 +37,7 @@ from halo.env import env_flag, nccl_timeout
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
+from halo.models.gradient_checkpointing_plan import is_planned_by_default
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
 from halo.runtime.collectives import broadcast_from_rank0
@@ -245,9 +246,11 @@ def configure_balancing_and_build_callbacks(
         max_seq_len=max_seq_len,
     )
     collator = {"packed_rows": packed_rows, "multimodal_rows": multimodal_rows}
-    # Under HALO_AUTO_CHECKPOINTING_PLAN a run left at the default plans wherever no refusal applies; "auto" in the
-    # config still raises on one.
-    planned_by_default = env_flag("HALO_AUTO_CHECKPOINTING_PLAN") and supports_gradient_checkpointing_plan(
+    # A run left at the default plans wherever no refusal applies, under HALO_AUTO_CHECKPOINTING_PLAN, which defaults
+    # on for a family registered as planned by default; "auto" in the config still raises on one.
+    planned_by_default = env_flag(
+        "HALO_AUTO_CHECKPOINTING_PLAN", is_planned_by_default(model)
+    ) and supports_gradient_checkpointing_plan(
         training_config, model, context.parallelism_config, context.trainer_cls, **collator
     )
     if args.gradient_checkpointing_plan == "auto" or planned_by_default:

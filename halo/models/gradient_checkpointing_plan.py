@@ -22,6 +22,9 @@ PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
 
+# Text decoder layer classes whose runs plan their checkpointing unless HALO_AUTO_CHECKPOINTING_PLAN says otherwise.
+_planned_by_default: set[type] = set()
+
 
 @dataclass(frozen=True)
 class StepMemory:
@@ -208,6 +211,17 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     backbone = backbone_with_layers(base_transformers_model(model))
     layers = list(decoder_layers(backbone)) if backbone is not None else []
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
+
+
+def register_planned_by_default(layer_cls: type) -> None:
+    """Idempotent: a run whose text decoder layers are all ``layer_cls`` plans its checkpointing by default."""
+    _planned_by_default.add(layer_cls)
+
+
+def is_planned_by_default(model: torch.nn.Module) -> bool:
+    """Whether every text decoder layer of ``model`` is of a class registered with :func:`register_planned_by_default`."""
+    layers = plan_layers(model)
+    return bool(layers) and all(isinstance(layer, tuple(_planned_by_default)) for layer in layers)
 
 
 def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:

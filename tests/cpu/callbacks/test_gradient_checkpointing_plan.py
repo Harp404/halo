@@ -37,6 +37,7 @@ from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import script as script_entry
 from halo.entrypoints.script import ScriptContext, configure_balancing_and_build_callbacks
+from halo.models import gradient_checkpointing_plan as plan_module
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
@@ -47,11 +48,13 @@ from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_policy,
     candidate_policies,
     checkpointed_layer_count,
+    is_planned_by_default,
     plan_budget_bytes,
     plan_layers,
     predict_peak,
     recompute_floor_index,
     refusal_reasons,
+    register_planned_by_default,
     reject_unplannable_run,
     resolve_policy,
 )
@@ -339,6 +342,28 @@ def _memory(**fields) -> StepMemory:
         "non_torch_bytes": 0,
     }
     return StepMemory(**{**base, **fields})
+
+
+def test_a_policy_adds_only_the_measured_bytes_of_the_layers_it_leaves_unchecked():
+    """Per-layer readings price each unchecked layer at its own recompute bytes less its input, not the largest's:
+    layers 1 and 3 of four left unchecked at k=2 add 20 + 4, where the largest-layer bound adds 2 * 40."""
+    by_layer = (6, 21, 41, 5)
+    measured = _memory(layer_recompute_bytes=41, layer_input_bytes=1, layer_recompute_bytes_by_layer=by_layer)
+    assert predict_peak(measured, 4, 2) == 100 + 20 + 4
+    assert predict_peak(measured, 4, CHECKPOINTING_OFF) == max(90 + 5 + 20 + 40 + 4, 100 + 69 - 41)
+    unmeasured = dataclasses.replace(measured, layer_recompute_bytes_by_layer=())
+    assert predict_peak(unmeasured, 4, 2) == 100 + 2 * 40
+
+
+def test_a_registered_decoder_class_plans_by_default_and_no_other_does():
+    model = _tiny("dense", layers=2)
+    layer_cls = type(plan_layers(model)[0])
+    assert not is_planned_by_default(model)
+    register_planned_by_default(layer_cls)
+    try:
+        assert is_planned_by_default(model)
+    finally:
+        plan_module._planned_by_default.discard(layer_cls)
 
 
 def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_torch_net_budget():
@@ -862,6 +887,7 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         mock.patch.object(script_entry, "configure_moe_balancing", return_value="none"),
         mock.patch.object(script_entry, "build_run_callbacks", side_effect=lambda *_args, **_kwargs: []),
         mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value="plan") as build,
+        mock.patch.object(script_entry, "is_planned_by_default", return_value=False),
     ):
         args = SimpleNamespace(gradient_checkpointing_plan="auto")
         assert configure_balancing_and_build_callbacks(
@@ -965,7 +991,6 @@ def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, pr
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
 
 
-
 def test_rows_that_all_hold_max_length_plan_as_packed():
     """No micro-batch of such rows outgrows another, so the plan may measure any one; a shorter row ends that."""
     module = load_script_module("scripts/training/sft.py", "halo_test_sft_uniform_rows")
@@ -988,6 +1013,7 @@ def test_a_run_supports_a_plan_on_a_gpu_with_no_refusal(monkeypatch):
     assert supports(_CLEAN)
     assert not supports(dataclasses.replace(_CLEAN, packed_rows=False))
     assert not supports(_CLEAN, cuda=False)
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
