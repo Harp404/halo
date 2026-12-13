@@ -27,7 +27,8 @@ PLAN_OFF_REMEDY = (
 class StepMemory:
     """Bytes. ``head_phase_peak`` is the peak before the first backward recompute, ``backward_peak`` before the
     optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved
-    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
+    set) at the largest, ``layer_recompute_bytes_by_layer`` the same per plan layer in order (empty when unmeasured),
+    and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
 
     peak: int
     head_phase_peak: int
@@ -36,6 +37,7 @@ class StepMemory:
     layer_input_bytes: int
     reserved_peak: int
     non_torch_bytes: int
+    layer_recompute_bytes_by_layer: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -126,11 +128,22 @@ def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
 
 
 def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
-    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through the
-    forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
-    after the activations are freed, is the same under every policy."""
+    """A layer that stops being checkpointed holds its own recompute's bytes less its input more through the forward
+    and the backward (the largest layer's for each, when no layer was measured on its own), and with no layer
+    checkpointed the backward loses its recompute; the optimizer phase, after the activations are freed, is the same
+    under every policy. Layers differ: on Nemotron-H Lightning at 8,192 tokens an MoE layer left 1.355 GiB and the
+    Mamba layers, whose first pass Halo keeps for the recompute, far less, so the largest for every layer predicted
+    82.8 GiB at every_n_layers=2 where the step peaked at 58.5."""
     checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = (num_layers - checkpointed) * (step.layer_recompute_bytes - step.layer_input_bytes)
+    by_layer = step.layer_recompute_bytes_by_layer
+    if len(by_layer) == num_layers:
+        extra = sum(
+            max(recomputed - step.layer_input_bytes, 0)
+            for index, recomputed in enumerate(by_layer)
+            if every_n_layers == CHECKPOINTING_OFF or index % every_n_layers
+        )
+    else:
+        extra = (num_layers - checkpointed) * (step.layer_recompute_bytes - step.layer_input_bytes)
     head_phase = step.head_phase_peak + extra
     backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
     return max(head_phase, backward, step.peak)

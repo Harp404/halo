@@ -95,11 +95,13 @@ class StepMemoryProbe:
         self._head_phase_peak = 0
         self._backward_peak: int | None = None
         self._recompute: list[int] = []
+        self._layers = plan_layers(model)
+        self._recompute_by_layer = [0] * len(self._layers)
         self._layer_input = 0
         self._in_backward_recompute = False
-        self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
-        for layer, checkpoint in self._checkpoint_funcs.items():
-            layer._gradient_checkpointing_func = self._measuring(checkpoint)
+        self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in self._layers}
+        for index, (layer, checkpoint) in enumerate(self._checkpoint_funcs.items()):
+            layer._gradient_checkpointing_func = self._measuring(checkpoint, index)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
         reader.reset_peak()
@@ -123,20 +125,21 @@ class StepMemoryProbe:
             backward_peak=peak if self._backward_peak is None else self._backward_peak,
             layer_recompute_bytes=max(self._recompute),
             layer_input_bytes=self._layer_input,
+            layer_recompute_bytes_by_layer=tuple(self._recompute_by_layer),
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
         )
 
-    def _measuring(self, checkpoint: Callable) -> Callable:
+    def _measuring(self, checkpoint: Callable, index: int) -> Callable:
         """``functools.wraps`` keeps the scoped marker and the ``__wrapped__`` chain to the installed ``partial``."""
 
         @functools.wraps(checkpoint)
         def measuring(function: Callable, *args, **kwargs):
-            return checkpoint(functools.partial(self._measure, function), *args, **kwargs)
+            return checkpoint(functools.partial(self._measure, function, index), *args, **kwargs)
 
         return measuring
 
-    def _measure(self, function: Callable, *args, **kwargs):
+    def _measure(self, function: Callable, index: int, *args, **kwargs):
         if not in_backward_pass():
             self._in_backward_recompute = False
             if args and isinstance(args[0], torch.Tensor):
@@ -147,7 +150,9 @@ class StepMemoryProbe:
             self._in_backward_recompute = True
         start = self._reader.allocated()
         output = function(*args, **kwargs)
-        self._recompute.append(self._reader.allocated() - start)
+        recomputed = self._reader.allocated() - start
+        self._recompute.append(recomputed)
+        self._recompute_by_layer[index] = max(self._recompute_by_layer[index], recomputed)
         return output
 
 
@@ -156,7 +161,7 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
     with the input and grows with the peaks and recompute bytes, and the budget shrinks with non-torch bytes and the
     reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak at the largest."""
     ratio = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
-    peak, head, backward, recompute, neg_input, world_ratio, non_torch = rank_max(
+    peak, head, backward, recompute, neg_input, world_ratio, non_torch, *by_layer = rank_max(
         [
             local.peak,
             local.head_phase_peak,
@@ -165,10 +170,11 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
             -local.layer_input_bytes,
             ratio,
             local.non_torch_bytes,
+            *local.layer_recompute_bytes_by_layer,
         ]
     )
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
-    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
+    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch, tuple(by_layer))
 
 
 def agree_plan(plan: GradientCheckpointingPlan) -> None:
