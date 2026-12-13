@@ -4,6 +4,7 @@ trainer does. Idempotent; a moved upstream signature fails loud. The composite's
 forward, are set at import."""
 
 import functools
+import itertools
 import logging
 from types import ModuleType
 from typing import NamedTuple
@@ -23,6 +24,7 @@ from halo.kernels.grouped_ssd_scan import grouped_chunk_scan
 from halo.kernels.mamba_scan_norm import mamba_mixer, replayed_linear
 from halo.kernels.mamba_ssd import scaled_value, ssd_skip
 from halo.kernels.relu_squared import relu_squared
+from halo.kernels.router_logits import WARM_TOKEN_COUNTS, router_logits
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -404,8 +406,8 @@ def _fused_mixer_forward(mixer, hidden_states, attention_mask, kwargs) -> torch.
 
 def warm_nemotron_h_kernels(model: nn.Module) -> None:
     """Compile and tune the fused mixer's kernels, forward and backward, for a whole row and for packed documents,
-    once per CUDA mixer layout of ``model``, and the relu2 kernel per CUDA dtype, on synthetic inputs, so no step
-    compiles one. Rank-local, no collective."""
+    once per CUDA mixer layout of ``model``, the relu2 kernel per CUDA dtype, and the router's logits kernel per CUDA
+    router shape, on synthetic inputs, so no step compiles one. Rank-local, no collective."""
     weight = next((p for p in model.parameters() if p.is_floating_point()), None)
     activates = weight is not None and weight.device.type == "cuda"
     activates = activates and any(isinstance(module, ReLUSquaredActivation) for module in model.modules())
@@ -451,7 +453,20 @@ def warm_nemotron_h_kernels(model: nn.Module) -> None:
                 **bounds,
             )
             out.sum().backward()
-    if layouts or activates:
+    routers = {
+        (module.weight.device, module.weight.dtype, tuple(module.weight.shape))
+        for module in model.modules()
+        if isinstance(module, nemotron_modeling.NemotronHTopkRouter) and module.weight.is_cuda
+    }
+    # The router's input takes the activations' dtype, one of the model's floating dtypes.
+    activation_dtypes = {p.dtype for p in model.parameters() if p.is_floating_point()} if routers else set()
+    for (device, dtype, (experts, hidden)), activations, tokens in itertools.product(
+        routers, activation_dtypes, WARM_TOKEN_COUNTS
+    ):
+        flat = torch.randn(tokens, hidden, device=device, dtype=activations, requires_grad=True)
+        gate = torch.zeros(experts, hidden, device=device, dtype=dtype, requires_grad=True)
+        router_logits(flat, gate).sum().backward()
+    if layouts or activates or routers:
         torch.cuda.synchronize()
 
 

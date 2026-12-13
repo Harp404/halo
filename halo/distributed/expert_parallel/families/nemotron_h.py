@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.router_logits import router_logits
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -57,8 +58,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return self._expert_activation(gate_up)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
+        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them: on CUDA on the tensor cores
+        at fp32's accuracy (:func:`router_logits`), elsewhere as that router does."""
         with torch.amp.autocast("cuda", enabled=False):
+            if flat.is_cuda:
+                return router_logits(flat, self.gate.weight)
             return F.linear(flat.float(), self.gate.weight.float())
 
     def _dispatch_compute_combine(
