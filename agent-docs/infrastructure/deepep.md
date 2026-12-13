@@ -251,7 +251,9 @@ the busiest rank ([measured split](../optimization/throughput-benchmarks.md#wher
 
 `HALO_EP_SHARED_OVERLAP=1` hides part of the dispatch behind the shared-expert MLP. It gained 2.1–2.5% on
 Qwen3.5-35B-A3B and Qwen3.6-35B-A3B `ep8` at 16k, with a small reduction-order shift in the gradients, and cost 4.6% on
-Qwen3.5-122B-A10B `ep8` with activation offload at 64k. `HALO_DEEPEP_NUM_SMS` tunes the split.
+Qwen3.5-122B-A10B `ep8` with activation offload at 64k. `HALO_DEEPEP_NUM_SMS` tunes the split. An EP layer's
+`SHARED_OVERLAP_DEFAULT` sets it when the variable is unset: on for Nemotron-H, where Lightning `ep8` on 8× H200 ran
+15,538 tokens/s/GPU against 15,252 at 8,192 × 1 and 14,454 against 14,310 at 8,192 × 6; off for every other family.
 
 ## Dispatch token ceiling
 

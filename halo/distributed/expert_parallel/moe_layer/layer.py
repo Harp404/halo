@@ -28,8 +28,8 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
+# Overlap of the shared-expert FFN with the latency-bound dispatch all-to-all, one stream per device: each family's
+# SHARED_OVERLAP_DEFAULT, which HALO_EP_SHARED_OVERLAP overrides either way.
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
@@ -67,6 +67,8 @@ class EPMoELayerBase(
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
+    # Off unless a family measured a gain: it cost 4.6% on Qwen3.5-122B-A10B ep8 with activation offload at 64k.
+    SHARED_OVERLAP_DEFAULT: ClassVar[bool] = False
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the
@@ -289,7 +291,7 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        if env_flag("HALO_EP_SHARED_OVERLAP", self.SHARED_OVERLAP_DEFAULT) and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)

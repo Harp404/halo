@@ -20,6 +20,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     HF_MODULE_NAMES = ("NemotronHMoE",)
     FAMILY = NEMOTRON_H
+    # Lightning ep8 on 8 H200s: 15,538 tokens/s/GPU against 15,252 at 8,192 x 1 (two launches a side) and 14,454
+    # against 14,310 at 8,192 x 6. Enabled with the participant's explicit approval (sensitive path), 2026-12-13.
+    SHARED_OVERLAP_DEFAULT = True
 
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
