@@ -21,6 +21,9 @@ _ROWS_PER_PROGRAM = 32
 # Heads one value/time-step backward program takes. On an H200 at Lightning's 8,192 tokens, 16 heads of 32 rows ran the
 # kernel in 77 us against 161 us for all 64 heads of 64 rows, the fastest of 4 to 64 heads and 16 to 64 rows.
 _HEADS_PER_PROGRAM = 16
+# Warps of one forward norm program, one norm group of one token: on an H200 at Lightning's 8,192 tokens, 2 ran it in
+# 66.8 us against 94.2 for Triton's default 4, and 69.0, 154.7 and 304.9 for 1, 8 and 16.
+_NORM_FWD_WARPS = 2
 
 
 @triton.jit
@@ -247,7 +250,7 @@ class _MambaMixer(torch.autograd.Function):
             rstd = torch.empty(tokens * (inner // group_size), device=projected.device, dtype=torch.float32)
             _skip_norm_fwd_kernel[(rstd.numel(),)](
                 o, rows, D, gate_rows, weight, y, rstd, rows.stride(0), gate_rows.stride(0), inner, group_size,
-                head_dim, eps, BLOCK=triton.next_power_of_2(group_size),
+                head_dim, eps, BLOCK=triton.next_power_of_2(group_size), num_warps=_NORM_FWD_WARPS,
             )  # fmt: skip
             replay.update(keep_conv=rows, keep_o=o, keep_rstd=rstd, keep_y=y, keep_scan=(dt, q, k, v_scan, *context))
         ctx.save_for_backward(
