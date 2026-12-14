@@ -34,7 +34,7 @@ partner_tracks: []
 title: "Nemotron-H Lightning: one fused Mamba op with replayed recompute, and Halo's checkpointing plan for fixed-length rows"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "SFT step time (main row nemotron-3.5-lightning-sft-ep8), with the tokenization and data-processing rows in the same entry. Mamba: Lightning's 23 Mamba mixers run between their projections as one autograd op (halo/kernels/mamba_scan_norm.py): causal conv, time step, x*dt, a grouped SSD scan whose value heads read their group's shared B and C without a copy (halo/kernels/grouped_ssd_scan.py, state and query/key-gradient kernels adapted from fla), and the D skip with the grouped gated norm in one Triton kernel each way; inside Halo's reentrant checkpoint the first pass keeps both projections' outputs and the scan's inputs and the recompute replays them, under a per-device memory ledger; every kernel is warmed at load. Experts: relu2 as one bit-identical kernel each way. Checkpointing: Halo's gradient_checkpointing_plan accepts rows that all hold max_length tokens (every kit SFT row) and runs by opt-in (HALO_AUTO_CHECKPOINTING_PLAN=1) where it refuses nothing. LoRA: each dense adapter's up-projection, scale and add as one addmm. Tokenization and data processing: raw text encoded in worker processes on their own Rust threads, encode overlapping the Arrow write, and under tokenizer_backend: hf gigatoken's encoder where it reproduces the tokenizer's ids (organizer-approved)."
+description: "SFT step time (main row nemotron-3.5-lightning-sft-ep8), with the tokenization and data-processing rows in the same entry. Mamba: Lightning's 23 Mamba mixers run between their projections as one autograd op (halo/kernels/mamba_scan_norm.py): Triton causal conv, time step, a grouped SSD scan whose value heads read their group's shared B and C without a copy (halo/kernels/grouped_ssd_scan.py; state and query/key-gradient kernels adapted from fla), and the D skip with the grouped gated norm in one Triton kernel each way. Inside Halo's checkpoint the first pass keeps its outputs and the recompute replays them under a per-device memory ledger budgeted on reserved memory. Checkpointing: Halo's gradient_checkpointing_plan prices each layer by its own measured recompute bytes and runs by default for Nemotron-H, so short rows drop recompute where memory allows. Also: relu2 and RMSNorm as Triton kernels, the EP router's fp32 logits on the tensor cores (tf32x3), the shared expert overlapped with the EP dispatch, AdamWBF16's multi-tensor launch on Hopper, wider Hopper configs for fla's output kernel. Every kernel is warmed at load. Tokenization and data processing: raw text encoded in a forked worker per CPU on gigatoken's encoder under tokenizer_backend: hf, where it reproduces the tokenizer's ids (rows bit-identical)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,10 +54,10 @@ base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/reference/compare.py run nemotron-3.5-lightning-sft-ep8 --base f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
   config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  gpus: 8
+  hardware: "H200"
   minutes: null     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -138,7 +138,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -148,9 +148,9 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+trajectories: ["https://huggingface.co/datasets/Harp404/halo-nemotron-trajectories"]
+builds_on: ["https://github.com/fla-org/flash-linear-attention", "https://github.com/marcelroed/gigatoken"]       # anyone else's published work you reused. You only get credit for what you add on top.
+writeup: "https://huggingface.co/spaces/Harp404/halo-nemotron-lightning-sft"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
@@ -158,8 +158,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents:            # coding agents used
   - {name: "Claude Code", model: "claude-opus-5-5"}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "Measured on 8x H200 (Nebius, image hopper-1.3.0), tokens/s per GPU, base vs head, every kit check ok. 1k x1 2,549 -> 3,885 (1.52x); 1k x32 8,137 -> 15,417 (1.90x); 2k x1 4,827 -> 7,623 (1.58x) [3 repeats a side]; 2k x20 8,197 -> 15,368 (1.88x); 4k x1 6,426 -> 12,386 (1.93x); 4k x11 8,139 -> 15,138 (1.86x); 8k x1 7,281 -> 15,744 (2.16x); 8k x6 7,963 -> 14,785 (1.86x); 16k x1 7,504 -> 14,320 (1.91x); 16k x3 7,677 -> 14,145 (1.84x); 32k x1 (= max) 7,291 -> 13,086 (1.80x) [1 repeat a side]. Geometric mean over the 12 points about 1.83x. A spot-VM preemption and the deadline cut the last eight points to 1 repeat a side, which the organizers allow; the kit writes no result block for a mixed run, so result stays empty for the judges' rerun. CPU rows: tokenization 7.24x, data-processing 5.94x (kit, 3 repeats). Trajectories: this Claude Code session, secrets and personal data redacted; short OpenRouter and NVIDIA Brev sessions kept no logs."           # free form: anything else the judges should know
+limitations: "Not bit-identical to the base, each within the kit's loss checks: the scan, conv and norms change summation order; the router's logits are tf32x3 (closer to fp64 than the base's fp32 GEMM); the shared-expert overlap reorders a gradient sum. Token ids and packed rows are bit-identical. The fused Mamba path needs heads and states at least 16 wide; a narrower mixer takes the torch scan. Measured on H200 only. Short batch-1 rows gain less (1.5-1.6x) because their step is mostly kernel-launch time. EP communication is DeepEP's, unchanged."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
